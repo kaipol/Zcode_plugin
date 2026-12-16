@@ -31,6 +31,28 @@ import { sha256File, sha256Buf, verifyPatchedArchive, atomicCopyFile } from "../
 import { findZcodeInstall, isZcodeRunning, forceCloseZcode } from "../core/platform.mjs";
 import { payloadText } from "../features/payloads.mjs";
 import { adaptInjectSource } from "../features/zcodeplus/adapt.mjs";
+import { applyBuiltinModelRules, removeBuiltinModelRules } from "./builtin-model-rules.mjs";
+import { prepareSessionRewindRuntime, commitSessionRewindRuntime } from "./session-rewind-runtime.mjs";
+
+// The builtin intelligent-configuration rules are config DATA, not asar
+// payloads: ZCode restores the file on every self-update, so install() runs
+// the idempotent apply on every pass (even on the hash fast path — a restored
+// builtin is exactly the case the fast path can miss, because an in-place app
+// data restore can leave the asar bytes untouched).
+function builtinRulesSuffix(disc) {
+  const r = applyBuiltinModelRules({ resourcesOverride: disc.resourcesDir });
+  if (!r.ok) throw new Error(`智能配置规则更新失败: ${r.error || "未知错误"}`);
+  return r.noop ? "" : ` ${r.note}`;
+}
+
+// restore() strips them again — restore means "back to official", and the
+// removal is inverse-by-modelMatch (never a backup rollback), so any rules
+// the app itself added since stay intact.
+function builtinRulesRemoveSuffix(disc) {
+  const r = removeBuiltinModelRules({ resourcesOverride: disc.resourcesDir });
+  if (!r.ok) throw new Error(`智能配置规则移除失败: ${r.error || "未知错误"}`);
+  return r.noop ? "" : ` ${r.note}`;
+}
 
 // macOS: ElectronAsarIntegrity (if configured) makes any patched asar refuse
 // to load. Detect it in Info.plist up front rather than bricking the app.
@@ -125,6 +147,7 @@ function repackAndRecord({ disc, targets, wanted, now }) {
   const { resourcesDir, asarPath } = disc;
   const baseline = resolveBaseline(asarPath);
   const baselineSentinels = sentinelsPresent(baseline.asar, targets);
+  const runtimePlan = prepareSessionRewindRuntime(resourcesDir, wanted.includes("sessionrewind") || !!baselineSentinels.sessionrewind);
 
   const patchMap = buildPatchMap(baseline.asar, targets, wanted, baselineSentinels);
   const expectedHashes = {};
@@ -142,7 +165,7 @@ function repackAndRecord({ disc, targets, wanted, now }) {
     fs.rmSync(liveTmp, { force: true });
     throw new Error("live copy size mismatch - aborted, original untouched");
   }
-  fs.renameSync(liveTmp, asarPath);
+  commitSessionRewindRuntime(runtimePlan, () => fs.renameSync(liveTmp, asarPath));
   fs.rmSync(tmpOut, { force: true });
 
   const patchedHash = sha256File(asarPath);
@@ -221,7 +244,13 @@ export async function install({
     ? canonicalFeatures([...FEATURE_ORDER.filter((f) => present[f]), only])
     : [...FEATURE_ORDER];
 
-const m = loadManifest();
+  if (_isRunning()) {
+    if (auto) throw new Error("deferred: zcode running");
+    if (!forceClose) throw new Error("ZCode 正在运行。请先退出 ZCode，或使用 --force-close。");
+    if (!_forceCloseFn()) throw new Error("无法退出 ZCode 进程，已放弃。");
+  }
+
+  const m = loadManifest();
   // Fast no-op: live bytes are exactly the recorded patched state, the recorded
   // payload sources still hash the same, and the wanted set is already covered —
   // a repeated one-click install costs one hash, not a repack. The fingerprint
@@ -236,22 +265,17 @@ const m = loadManifest();
       // records it — after that the fast path resumes. Skipping it would let a
       // payload-source change stay masked indefinitely on pre-fingerprint installs.
       const fpMatches = !!m.payloadFingerprint && m.payloadFingerprint === fp;
-      if (liveCoversWanted && fpMatches && sha256File(asarPath) === m.patchedHash) {
-        return { ok: true, noop: true, features: canonicalFeatures(Object.keys(present).filter((f) => present[f])), note: "已是目标安装状态,无需更改。" };
+      if (liveCoversWanted && fpMatches && sha256File(asarPath) === m.patchedHash &&
+          !prepareSessionRewindRuntime(disc.resourcesDir, wanted.includes("sessionrewind")).changed) {
+        return { ok: true, noop: true, features: canonicalFeatures(Object.keys(present).filter((f) => present[f])), note: "已是目标安装状态,无需更改。" + builtinRulesSuffix(disc) };
       }
     } catch {}
-  }
-
-  if (_isRunning()) {
-    if (auto) throw new Error("deferred: zcode running");
-    if (!forceClose) throw new Error("ZCode 正在运行。请先退出 ZCode，或使用 --force-close。");
-    if (!_forceCloseFn()) throw new Error("无法退出 ZCode 进程，已放弃。");
   }
 
   const res = repackAndRecord({ disc, targets, wanted, now: new Date().toISOString() });
   return {
     ...res,
-    note: "重启 ZCode（完全退出后启动）即可生效：设置页出现「⚡️ 拉取模型」，输入框旁出现 ✨ 提示词增强。",
+    note: "重启 ZCode（完全退出后启动）即可生效：设置页出现「⚡️ 拉取模型」，输入框旁出现 ✨ 提示词增强。" + builtinRulesSuffix(disc),
   };
 }
 
@@ -273,28 +297,29 @@ export async function restore({
   if (!fs.existsSync(backup)) throw new Error(`找不到基线备份：${backup}`);
 
   const currentHash = sha256File(asarPath);
-  if (currentHash === m.originalHash) return { ok: true, noop: true, note: "当前已是基线状态，无需还原。" };
-  if (currentHash !== m.patchedHash && !force)
-    throw new Error("当前 app.asar 既不是本套件注入的版本也不是记录中的基线（ZCode 更新过？）。用 --force 覆盖为基线，或先确认。");
-
+  const baselineClean = !(m.baseline && m.baseline.clean === false);
+  const runtimePlan = prepareSessionRewindRuntime(disc.resourcesDir, !baselineClean && !!sentinelsPresent(backup, discoverTargets(backup)).sessionrewind);
   if (_isRunning()) {
     if (auto) throw new Error("deferred: zcode running");
     if (!forceClose) throw new Error("ZCode 正在运行。请先退出，或使用 --force-close。");
     if (!_forceCloseFn()) throw new Error("无法退出 ZCode 进程，已放弃。");
   }
+  if (currentHash === m.originalHash && !runtimePlan.changed)
+    return { ok: true, noop: true, note: "当前已是基线状态，无需还原。" + builtinRulesRemoveSuffix(disc) };
+  if (currentHash !== m.originalHash && currentHash !== m.patchedHash && !force)
+    throw new Error("当前 app.asar 既不是本套件注入的版本也不是记录中的基线（ZCode 更新过？）。用 --force 覆盖为基线，或先确认。");
 
-  atomicCopyFile(backup, asarPath, { expectSize: fs.statSync(backup).size });
+  commitSessionRewindRuntime(runtimePlan, () => atomicCopyFile(backup, asarPath, { expectSize: fs.statSync(backup).size }));
   const st = fs.statSync(asarPath);
   m.restoredAt = new Date().toISOString();
   m.patchedStat = { size: st.size, mtimeMs: st.mtimeMs };
   saveManifest(m);
   clearPending();
-  const baselineClean = !(m.baseline && m.baseline.clean === false);
   return {
     ok: true,
-    note: baselineClean
+    note: (baselineClean
       ? "已还原官方原版 app.asar（全部特性一并移除）。重启 ZCode 生效。"
-      : "已还原到基线（该基线迁移自旧插件的部分注入态，其中的旧注入保留）。重启 ZCode 生效。",
+      : "已还原到基线（该基线迁移自旧插件的部分注入态，其中的旧注入保留）。重启 ZCode 生效。") + builtinRulesRemoveSuffix(disc),
   };
 }
 

@@ -1,9 +1,14 @@
 # zcode-suite one-click installer for Windows (PowerShell).
-# usage: powershell -ExecutionPolicy Bypass -File scripts\install.ps1 [-Only modelhub|zcodeplus] [-ForceClose] [-Resources <dir>]
+# usage: powershell -ExecutionPolicy Bypass -File scripts\install.ps1 [-Only modelhub|zcodeplus|sessionrewind] [-ForceClose] [-Resources <dir>]
+#        [-Provider <id> -HeaderPreset <name>] [-Header <Name:Value[]>] [-ClearHeaders]
 param(
   [string]$Only = "",
   [switch]$ForceClose,
-  [string]$Resources = ""
+  [string]$Resources = "",
+  [string]$Provider = "",
+  [string]$HeaderPreset = "",
+  [string[]]$Header = @(),
+  [switch]$ClearHeaders
 )
 $ErrorActionPreference = "Stop"
 Set-Location (Join-Path $PSScriptRoot "..")
@@ -25,8 +30,16 @@ $cliArgs = @()
 if ($Only) { $cliArgs += @("--only", $Only) }
 if ($ForceClose) { $cliArgs += "--force-close" }
 if ($Resources) { $cliArgs += @("--resources", $Resources) }
+$configureHeaders = $HeaderPreset -or $ClearHeaders -or ($Header.Count -gt 0)
+if ($configureHeaders) {
+  if (-not $Provider) { Write-Host "[x] -Provider is required when setting request headers." -ForegroundColor Red; exit 1 }
+  $cliArgs += @("--provider", $Provider)
+  if ($HeaderPreset) { $cliArgs += @("--header-preset", $HeaderPreset) }
+  if ($ClearHeaders) { $cliArgs += "--clear-headers" }
+  foreach ($headerValue in $Header) { $cliArgs += @("--header", $headerValue) }
+}
 
-Write-Host "[i] one-click install zcode-suite (model-hub + zcode+): one backup, one repack, one repair trigger"
+Write-Host "[i] install model-hub + zcode+ + session rewind; refresh builtin model rules (revision = 9999) on every install"
 node bin/zcode-suite.mjs install @cliArgs
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-Write-Host "[i] done. Fully quit and restart ZCode to see both buttons."
+Write-Host "[i] done. Fully quit and restart ZCode to load all features and model rules."

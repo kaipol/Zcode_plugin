@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# zcode-suite one-click installer (macOS / Linux): model-hub + zcode+ in one
-# pass — one backup, one repack, one auto-repair trigger.
-# usage: ./scripts/install.sh [--only modelhub|zcodeplus] [--no-watch]
+# zcode-suite one-click installer (macOS / Linux): all three features and
+# builtin model rules (revision = 9999), refreshed on every installation.
+# usage: ./scripts/install.sh [--only modelhub|zcodeplus|sessionrewind] [--no-watch]
 #        [--no-skill] [--force-close] [--resources <dir>]
+#        [--provider <id> --header-preset <name>] [--header <Name:Value>] [--clear-headers]
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -16,5 +17,5 @@ if [ "$NODE_MAJOR" -lt 18 ]; then
   exit 1
 fi
 
-echo "[i] 一键安装 zcode-suite（model-hub + zcode+：一次备份、一次注入、一个自愈触发器）"
+echo "[i] 安装 model-hub + zcode+ + 会话回退；每次安装更新内置模型智能配置（revision = 9999）"
 exec node bin/zcode-suite.mjs install "$@"

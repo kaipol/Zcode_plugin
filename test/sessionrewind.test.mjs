@@ -38,6 +38,22 @@ test("sessionrewind payloads are self-consistent", () => {
   assert.ok(ui.includes('"/fork"'));
 });
 
+test("sessionrewind renderer carries the model-switch marker clearing contract", () => {
+  const ui = payloadText("sessionrewind/ui/zcode-session-rewind.js");
+  // rewinds keep timeline_event/model_change markers on the branch, so the UI
+  // clears them visually: hide by the renderer's own marker row attributes,
+  // remember the cleared set per session, and offer a restore.
+  assert.ok(ui.includes('data-row-kind="timelineMarker"') && ui.includes('data-marker-type="modelChange"'));
+  assert.ok(ui.includes("data-sr-marker-hidden"), "hidden markers must be marked and hidden by CSS");
+  assert.ok(ui.includes("zcode-sr-clear-markers-v1"), "the cleared set must persist per session");
+  assert.ok(ui.includes('data-sr="clearMarkers"'), "the rewind confirm must offer the clearing option");
+  assert.ok(ui.includes('data-sr="restoreMarkers"'), "cleared markers must be restorable");
+  // capture happens before the command is sent (the timeline re-renders after)
+  const cap = ui.indexOf("const sigs = clearMarkers ? captureMarkerSigs() : [];");
+  const send = ui.indexOf("await rewindConversation(sessionId, turn.messageId);");
+  assert.ok(cap >= 0 && send > cap, "markers must be captured before the rewind command is sent");
+});
+
 test("install wires sessionrewind into every layer, remove strips only it", async () => {
   await install({ resourcesOverride: fx.resourcesDir, _isRunning: notRunning });
   const targets = targetsOf(fx.asarPath);

@@ -1,6 +1,6 @@
 /* __ZCODE_SESSION_REWIND_V1__ main-process handlers (appended block, asar 注入版).
  * Self-contained; safe to remove this whole block to uninstall.
- * Registers: sessionrewind:request (listSessions / listTurns / insertText / submit / dbInfo).
+ * Registers: sessionrewind:request (listSessions / listTurns / insertText / dbInfo).
  *
  * 机制说明(为什么这样做):
  *   ZCode 桌面版的会话时间线由**独立的 agent 运行时子进程**(resources/glm/zcode.cjs)
@@ -166,6 +166,7 @@
             branchGeneration: (rev && rev.branchGeneration) || 0,
             cutAfter: (rev && rev.branchCutAfterMessageID) || null,
             messageId: (rev && rev.messageID) || null,
+            targetMessageId: (rev && rev.targetMessageID) || null,
           },
           turns,
           hiddenCount: turns.filter((t) => !t.visible).length,
@@ -196,13 +197,6 @@
       wc.insertText(String(text));
     }
 
-    // 受信提交:向当前聚焦元素注入真实 Enter 按键,等价用户按回车发送。
-    // 渲染层的自动发送优先点击发送按钮,失败时才走这里(例如按钮一时不可用)。
-    function submitTrusted(wc) {
-      wc.sendInputEvent({ type: "keyDown", keyCode: "Enter" });
-      wc.sendInputEvent({ type: "keyUp", keyCode: "Enter" });
-    }
-
     async function handleRequest(event, raw) {
       let msg;
       try { msg = typeof raw === "string" ? JSON.parse(raw) : raw; } catch { return { ok: false, error: "无效请求" }; }
@@ -212,10 +206,6 @@
         if (msg.type === "listTurns") return listTurns(msg.sessionId, msg.limit);
         if (msg.type === "insertText") {
           insertTrusted(event.sender, msg.text);
-          return { ok: true };
-        }
-        if (msg.type === "submit") {
-          submitTrusted(event.sender);
           return { ok: true };
         }
         return { ok: false, error: "未知请求类型" };

@@ -40,6 +40,12 @@
       readTemplates: function () {
         return electron.ipcRenderer.invoke("modelhub:read-templates");
       },
+      headerPresets: function () {
+        return electron.ipcRenderer.invoke("modelhub:header-presets");
+      },
+      validateHeaders: function (headers) {
+        return electron.ipcRenderer.invoke("modelhub:validate-headers", headers || {});
+      },
     });
   } catch (e) {
     try {

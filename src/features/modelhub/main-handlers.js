@@ -54,20 +54,71 @@
       if (/\/api$/.test(base)) cands.unshift(base + "/v1/models");
       return [...new Set(cands)];
     }
-    function authHeaders(dialect, key, extra) {
-      const h = { Accept: "application/json", ...(extra || {}) };
-      if (dialect === "anthropic") {
-        if (key) {
-          h["x-api-key"] = key.trim();
-          h["Authorization"] = "Bearer " + key.trim();
-        }
-        h["anthropic-version"] = h["anthropic-version"] || "2023-06-01";
-      } else if (dialect === "gemini") {
-        if (key) h["x-goog-api-key"] = key.trim();
-      } else if (key) {
-        h["Authorization"] = "Bearer " + key.trim();
+    const HEADER_PRESETS = {
+      none: {},
+      codex: { originator: "codex_cli_rs" },
+      "claude-code": { "user-agent": "claude-code" },
+      "gemini-cli": { "user-agent": "gemini-cli" },
+      cursor: { "user-agent": "cursor" },
+      aider: { "user-agent": "aider" },
+      continue: { "user-agent": "continue" },
+    };
+    const HEADER_ALIASES = {
+      "": "none", default: "none", "codex-cli": "codex", "openai-codex": "codex",
+      claude: "claude-code", "claude_code": "claude-code", gemini: "gemini-cli", "gemini_cli": "gemini-cli",
+    };
+    const HEADER_TOKEN_RE = /^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/;
+    const FORBIDDEN_HEADERS = new Set(["host", "content-length", "connection", "transfer-encoding", "upgrade", "keep-alive", "proxy-authorization", "proxy-authenticate", "te", "trailer"]);
+    const PROTECTED_HEADERS = new Set(["authorization", "x-api-key", "x-goog-api-key"]);
+    const PROTOCOL_HEADERS = new Set(["content-type"]);
+    function normalizeHeaderPreset(value) {
+      const raw = String(value == null ? "none" : value).trim().toLowerCase();
+      const name = HEADER_ALIASES[raw] || raw;
+      if (!Object.prototype.hasOwnProperty.call(HEADER_PRESETS, name)) throw new Error("unknown request-header preset: " + value);
+      return name;
+    }
+    function normalizeHeaders(input, allowProtected, allowProtocol) {
+      if (input == null) return {};
+      if (!input || typeof input !== "object" || Array.isArray(input)) throw new TypeError("request headers must be a plain object");
+      const out = {};
+      for (const [rawName, rawValue] of Object.entries(input)) {
+        const name = String(rawName).trim().toLowerCase();
+        if (!name || name.length > 256 || !HEADER_TOKEN_RE.test(name)) throw new Error("invalid request-header name: " + rawName);
+        if (FORBIDDEN_HEADERS.has(name)) throw new Error("request-header is not allowed: " + rawName);
+        if (!allowProtected && PROTECTED_HEADERS.has(name)) throw new Error("request-header is managed by the provider: " + rawName);
+        if (!allowProtocol && PROTOCOL_HEADERS.has(name)) throw new Error("request-header is managed by the protocol: " + rawName);
+        if (typeof rawValue !== "string" && typeof rawValue !== "number" && typeof rawValue !== "boolean") throw new Error("request-header value must be scalar: " + rawName);
+        const value = String(rawValue);
+        if (/[\x00-\x1f\x7f]/.test(value)) throw new Error("request-header contains a control character: " + rawName);
+        if (value.length > 8192) throw new Error("request-header value is too long: " + rawName);
+        out[name] = value;
       }
-      return h;
+      return out;
+    }
+    function resolveHeaders({ defaults, preset = "none", custom, auth } = {}) {
+      const out = Object.assign({}, normalizeHeaders(defaults, false, true), normalizeHeaders(HEADER_PRESETS[normalizeHeaderPreset(preset)]), normalizeHeaders(custom));
+      if (auth) Object.assign(out, normalizeHeaders(auth, true, true));
+      return out;
+    }
+    function headerPresetList() {
+      return Object.entries(HEADER_PRESETS).map(([name, headers]) => ({ name, headers: Object.assign({}, headers) }));
+    }
+    function authHeaders(dialect, key, extra, preset, defaults) {
+      const h = resolveHeaders({ defaults: Object.assign({ Accept: "application/json" }, defaults || {}), preset: preset || "none", custom: extra });
+      const value = String(key || "").trim();
+      const auth = {};
+      if (dialect === "anthropic") {
+        if (value) {
+          auth["x-api-key"] = value;
+          auth.authorization = "Bearer " + value;
+        }
+        if (!Object.prototype.hasOwnProperty.call(h, "anthropic-version")) h["anthropic-version"] = "2023-06-01";
+      } else if (dialect === "gemini") {
+        if (value) auth["x-goog-api-key"] = value;
+      } else if (value) {
+        auth.authorization = "Bearer " + value;
+      }
+      return resolveHeaders({ defaults: h, auth });
     }
     function httpRequest(url, options) {
       const { headers = {}, method = "GET", body = null, timeout = 10000, redirects = 3 } = options || {};
@@ -84,7 +135,9 @@
         const req = mod.request(u, { method, headers, timeout }, (res) => {
           if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && redirects > 0) {
             res.resume();
-            return resolve(httpRequest(new URL(res.headers.location, u).toString(), { headers, method, body, timeout, redirects: redirects - 1 }));
+            const redirect = new URL(res.headers.location, u);
+            const nextHeaders = redirect.origin === u.origin ? headers : {};
+            return resolve(httpRequest(redirect.toString(), { headers: nextHeaders, method, body, timeout, redirects: redirects - 1 }));
           }
           const chunks = [];
           let len = 0;
@@ -121,7 +174,7 @@
     function redact(u) {
       return String(u).replace(/([?&])key=[^&]*/g, "$1key=***");
     }
-    async function fetchModels({ baseUrl, apiKey, headers, dialect }) {
+    async function fetchModels({ baseUrl, apiKey, headers, headerPreset, dialect }) {
       const base = normBase(baseUrl);
       if (!base) return { ok: false, error: "empty baseUrl" };
       const dialects = dialect === "auto" || !dialect ? ["openai", "anthropic", "gemini"] : [dialect];
@@ -133,7 +186,7 @@
               ? url + (url.includes("?") ? "&" : "?") + "key=" + encodeURIComponent(apiKey.trim())
               : url;
           try {
-            const res = await httpRequest(target, { headers: authHeaders(d, apiKey, headers) });
+            const res = await httpRequest(target, { headers: authHeaders(d, apiKey, headers, headerPreset) });
             if (res.status < 200 || res.status >= 300) {
               errors.push(d + " " + redact(target) + " -> HTTP " + res.status);
               continue;
@@ -148,7 +201,7 @@
       }
       return { ok: false, error: errors.join("; ") };
     }
-    async function probeVision({ baseUrl, apiKey, model, headers, dialect }) {
+    async function probeVision({ baseUrl, apiKey, model, headers, headerPreset, dialect }) {
       const base = normBase(baseUrl);
       const attempts = dialect === "auto" || !dialect ? ["openai", "anthropic"] : [dialect];
       let lastErr = "no endpoint accepted the probe";
@@ -169,7 +222,7 @@
         try {
           const res = await httpRequest(url, {
             method: "POST",
-            headers: { "Content-Type": "application/json", ...authHeaders(d, apiKey, headers) },
+            headers: authHeaders(d, apiKey, headers, headerPreset, { "Content-Type": "application/json" }),
             body: JSON.stringify(body),
             timeout: 15000,
           });
@@ -255,10 +308,51 @@
       });
       return mcr.manualProviderModelRules.length !== before;
     }
+    // OpenAI GPT endpoints reject the thinking-wrapper body the generic map
+    // produces — GPT models never get the plugin's reasoning map, and rules
+    // written before that exclusion are cleaned on read. Only the exact
+    // plugin-generated map text is stripped (whitespace-normalized compare);
+    // maps from ZCode, another tool or the user are left untouched.
+    function isGptModel(modelId) {
+      return /gpt/i.test(String(modelId ?? ""));
+    }
+    function reasoningLevelMapText() {
+      return 'reasoningLevel == "disabled"\n  ? {\n      "thinking": {\n        "type": "disabled"\n      }\n    }\n  : {\n      "thinking": {\n        "type": "enabled"\n      },\n      "reasoning_effort": reasoningLevel\n    }';
+    }
+    function migrateGptReasoningMaps(cfg) {
+      const mcr = modelRulesOf(cfg);
+      if (!mcr) return 0;
+      let changed = 0;
+      const mapText = reasoningLevelMapText();
+      for (const rules of [mcr.providerModelRules, mcr.manualProviderModelRules]) {
+        for (const rule of rules) {
+          if (!rule || typeof rule !== "object") continue;
+          if (!isGptModel(rule.modelId)) continue;
+          const c = rule.config && typeof rule.config === "object" ? rule.config : {};
+          const specs = c.optionSpecs && typeof c.optionSpecs === "object" ? c.optionSpecs : {};
+          const rl = specs.reasoningLevel && typeof specs.reasoningLevel === "object" ? specs.reasoningLevel : null;
+          if (!rl || typeof rl.map !== "string") continue;
+          if (rl.map.replace(/\s+/g, "") !== mapText.replace(/\s+/g, "")) continue;
+          const nextRl = Object.assign({}, rl);
+          delete nextRl.map;
+          const nextSpecs = Object.assign({}, specs);
+          if (Object.keys(nextRl).length) nextSpecs.reasoningLevel = nextRl;
+          else delete nextSpecs.reasoningLevel;
+          const nextCfg = Object.assign({}, c);
+          if (Object.keys(nextSpecs).length) nextCfg.optionSpecs = nextSpecs;
+          else delete nextCfg.optionSpecs;
+          rule.config = nextCfg;
+          changed++;
+        }
+      }
+      return changed;
+    }
     function readConfig() {
       const target = resolveConfigPath();
       const cfg = JSON.parse(fs.readFileSync(target, "utf8"));
-      if (migrateSmartConfig(cfg)) {
+      const converted = migrateSmartConfig(cfg);
+      const stripped = migrateGptReasoningMaps(cfg);
+      if (converted || stripped) {
         // persist so the app picks the converted config up on its next read
         try {
           const tmp = target + ".model-hub-tmp";
@@ -363,6 +457,8 @@
       return { ok: true };
     });
     await register("modelhub:read-templates", async () => ({ ok: true, data: readBuiltinTemplates() }));
+    await register("modelhub:header-presets", async () => ({ ok: true, data: headerPresetList() }));
+    await register("modelhub:validate-headers", async (headers) => ({ ok: true, data: normalizeHeaders(headers) }));
     await register("modelhub:fetch-models", async (p) => fetchModels(p || {}));
     await register("modelhub:probe-vision", async (p) => probeVision(p || {}));
   } catch (e) {

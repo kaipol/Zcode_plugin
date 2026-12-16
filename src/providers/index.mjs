@@ -3,6 +3,7 @@
 // CLI layer. The copy injected into the Electron main process re-implements
 // the same rules inline (self-contained snippet, no imports possible).
 // API keys are never logged or persisted outside the user's own config.
+import { normalizeHeaders, normalizeHeaderPreset, resolveHeaders } from "../headers.mjs";
 
 export function normalizeBase(baseUrl) {
   return String(baseUrl || "").trim().replace(/\/+$/, "");
@@ -41,20 +42,27 @@ export function candidatesFor(dialect, baseUrl) {
   return [...new Set(cands)];
 }
 
-export function authHeaders(dialect, apiKey, extraHeaders) {
-  const h = { Accept: "application/json", ...(extraHeaders || {}) };
+export function authHeaders(dialect, apiKey, extraHeaders, headerPreset = "none", defaults = {}) {
+  const custom = normalizeHeaders(extraHeaders);
+  const h = resolveHeaders({
+    defaults: { Accept: "application/json", ...defaults },
+    preset: normalizeHeaderPreset(headerPreset),
+    custom,
+  });
+  const key = String(apiKey || "").trim();
+  const auth = {};
   if (dialect === "anthropic") {
-    if (apiKey) {
-      h["x-api-key"] = apiKey.trim();
-      h["Authorization"] = `Bearer ${apiKey.trim()}`;
+    if (key) {
+      auth["x-api-key"] = key;
+      auth.authorization = `Bearer ${key}`;
     }
-    h["anthropic-version"] = h["anthropic-version"] || "2023-06-01";
+    if (!Object.prototype.hasOwnProperty.call(h, "anthropic-version")) h["anthropic-version"] = "2023-06-01";
   } else if (dialect === "gemini") {
-    if (apiKey) h["x-goog-api-key"] = apiKey.trim();
-  } else if (apiKey) {
-    h["Authorization"] = `Bearer ${apiKey.trim()}`;
+    if (key) auth["x-goog-api-key"] = key;
+  } else if (key) {
+    auth.authorization = `Bearer ${key}`;
   }
-  return h;
+  return resolveHeaders({ defaults: h, auth });
 }
 
 const VISION_RE =
@@ -82,7 +90,7 @@ export function parseModelsResponse(dialect, json) {
   return [...new Set(out)].sort().map((id) => ({ id, visionGuess: visionGuess(id) }));
 }
 
-export async function fetchModels(baseUrl, apiKey, { dialect = "auto", headers, timeoutMs = 10000, signal } = {}) {
+export async function fetchModels(baseUrl, apiKey, { dialect = "auto", headers, headerPreset = "none", timeoutMs = 10000, signal } = {}) {
   const dialects = dialect === "auto" ? ["openai", "anthropic", "gemini"] : [dialect];
   const errors = [];
   for (const d of dialects) {
@@ -95,7 +103,7 @@ export async function fetchModels(baseUrl, apiKey, { dialect = "auto", headers, 
         const ctrl = new AbortController();
         const t = setTimeout(() => ctrl.abort(), timeoutMs);
         if (signal) signal.addEventListener("abort", () => ctrl.abort(), { once: true });
-        const res = await fetch(target, { headers: authHeaders(d, apiKey, headers), signal: ctrl.signal });
+        const res = await fetch(target, { headers: authHeaders(d, apiKey, headers, headerPreset), signal: ctrl.signal, redirect: "error" });
         clearTimeout(t);
         if (!res.ok) {
           errors.push(`${d} ${redactUrl(target)} -> HTTP ${res.status}`);
@@ -121,7 +129,7 @@ export function redactUrl(url) {
 export const PNG_1PX =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
 
-export async function probeVision(baseUrl, apiKey, model, { dialect = "auto", headers, timeoutMs = 15000 } = {}) {
+export async function probeVision(baseUrl, apiKey, model, { dialect = "auto", headers, headerPreset = "none", timeoutMs = 15000 } = {}) {
   const base = normalizeBase(baseUrl);
   const attempts =
     dialect === "auto" ? ["openai", "anthropic"] : [dialect];
@@ -163,9 +171,10 @@ export async function probeVision(baseUrl, apiKey, model, { dialect = "auto", he
       const t = setTimeout(() => ctrl.abort(), timeoutMs);
       const res = await fetch(url, {
         method: "POST",
-        headers: { "Content-Type": "application/json", ...authHeaders(d, apiKey, headers) },
+        headers: authHeaders(d, apiKey, headers, headerPreset, { "Content-Type": "application/json" }),
         body: JSON.stringify(body),
         signal: ctrl.signal,
+        redirect: "error",
       });
       clearTimeout(t);
       const text = await res.text();

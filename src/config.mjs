@@ -10,6 +10,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { stateDir, zcodeProviderConfigPath } from "./core/platform.mjs";
 import { atomicWriteBuffer } from "./core/verify.mjs";
+import { normalizeHeaders } from "./headers.mjs";
 
 // single source of truth lives in core/platform.mjs
 export { zcodeProviderConfigPath };
@@ -90,6 +91,14 @@ function isPlainObject(v) {
   return !!v && typeof v === "object" && !Array.isArray(v);
 }
 
+function safeHeaders(v) {
+  try {
+    return normalizeHeaders(v);
+  } catch {
+    return {};
+  }
+}
+
 function hasOnlyKeys(v, allowed) {
   if (!isPlainObject(v)) return false;
   const keys = Object.keys(v);
@@ -137,12 +146,57 @@ function migrateSmartConfig(cfg) {
   return mcr.manualProviderModelRules.length !== before;
 }
 
+// OpenAI GPT endpoints reject the thinking-wrapper body the generic map
+// produces (they take a bare reasoning_effort), and the app's builtin
+// intelligent configuration already resolves their effort levels — so GPT
+// models never get the plugin's reasoning map at all.
+export function isGptModel(modelId) {
+  return /gpt/i.test(String(modelId ?? ""));
+}
+
+// GPT rules written before the exclusion above carry the plugin's generic map.
+// Strip exactly that map (never a map ZCode, another tool or the user wrote —
+// same only-touch-what-we-generated rule as migrateSmartConfig) whenever the
+// config is read. optionSpecs stays intact around the removed key.
+function sameReasoningMapText(a, b) {
+  return typeof a === "string" && typeof b === "string" && a.replace(/\s+/g, "") === b.replace(/\s+/g, "");
+}
+
+function migrateGptReasoningMaps(cfg) {
+  const mcr = modelConfigRules(cfg);
+  if (!mcr) return 0;
+  let changed = 0;
+  for (const rules of [mcr.providerModelRules, mcr.manualProviderModelRules]) {
+    for (const rule of rules) {
+      if (!rule || typeof rule !== "object") continue;
+      if (!isGptModel(rule.modelId)) continue;
+      const c = rule.config && typeof rule.config === "object" ? rule.config : {};
+      const specs = c.optionSpecs && typeof c.optionSpecs === "object" ? c.optionSpecs : {};
+      const rl = specs.reasoningLevel && typeof specs.reasoningLevel === "object" ? specs.reasoningLevel : null;
+      if (!rl || !sameReasoningMapText(rl.map, REASONING_LEVEL_MAP)) continue;
+      const nextRl = { ...rl };
+      delete nextRl.map;
+      const nextSpecs = { ...specs };
+      if (Object.keys(nextRl).length) nextSpecs.reasoningLevel = nextRl;
+      else delete nextSpecs.reasoningLevel;
+      const nextCfg = { ...c };
+      if (Object.keys(nextSpecs).length) nextCfg.optionSpecs = nextSpecs;
+      else delete nextCfg.optionSpecs;
+      rule.config = nextCfg;
+      changed++;
+    }
+  }
+  return changed;
+}
+
 export function readConfig(configPath = zcodeProviderConfigPath()) {
   if (!fs.existsSync(configPath)) return null;
   try {
     const cfg = JSON.parse(fs.readFileSync(configPath, "utf8"));
     migrateLegacyTombstones(cfg);
-    if (migrateSmartConfig(cfg)) {
+    const converted = migrateSmartConfig(cfg);
+    const stripped = migrateGptReasoningMaps(cfg);
+    if (converted || stripped) {
       // persist the conversion so the app picks it up on its next read; a
       // failure here must never break the command that triggered the read
       try {
@@ -187,6 +241,7 @@ function newProviderView(rule, index) {
     kind: apiType.includes("anthropic") ? "anthropic" : "openai-compatible",
     baseURL: String(api.baseUrl ?? api.baseURL ?? c.baseUrl ?? c.baseURL ?? ""),
     apiKey: String(access.apiKey ?? c.apiKey ?? ""),
+    headers: safeHeaders(api.headers),
     models,
     modelOrder,
     personalModelIds,
@@ -216,6 +271,7 @@ export function listProviders(cfg) {
       kind: p.kind || "openai-compatible",
       baseURL: opts.baseURL || p.baseURL || "",
       apiKey: opts.apiKey || p.apiKey || "",
+      headers: safeHeaders(opts.headers || p.headers),
       models: p.models || {},
       modelOrder: Object.keys(p.models || {}),
       personalModelIds: [],
@@ -343,6 +399,8 @@ export function backfillReasoningMaps(cfg) {
       const rule = findSmartRule(mcr, providerId, modelId);
       if (rule?.config?.enabled === false) { skipped++; continue; }
       if (rule?.config?.optionSpecs?.reasoningLevel?.map === REASONING_LEVEL_MAP) { skipped++; continue; }
+      // GPT models stay on the builtin recommendation — no plugin map
+      if (isGptModel(modelId)) { skipped++; continue; }
       ensureReasoningMap(mcr, providerId, modelId);
       changed++;
     }
@@ -351,6 +409,9 @@ export function backfillReasoningMaps(cfg) {
 }
 
 function ensureReasoningMap(mcr, providerId, modelId) {
+  // GPT endpoints reject the thinking-wrapper body this map produces — never
+  // write it there (the app's builtin recommendation resolves effort levels)
+  if (isGptModel(modelId)) return;
   const rule = findSmartRule(mcr, providerId, modelId);
   if (!rule) {
     mcr.providerModelRules.push({
@@ -535,12 +596,29 @@ export function mergeFetchedModels(cfg, providerKey, fetched, { selected } = {})
   return mergeLegacyModels(cfg, entry, fetched, selected);
 }
 
-export async function syncProvider(cfg, provider, { dialect, selected, timeoutMs } = {}) {
+export function setProviderHeaders(cfg, providerKey, headers) {
+  const entry = getProviderEntry(cfg, providerKey);
+  const normalized = normalizeHeaders(headers);
+  if (entry.format === "providerRules") {
+    const c = entry.rule.config && typeof entry.rule.config === "object" ? entry.rule.config : (entry.rule.config = {});
+    const api = c.api && typeof c.api === "object" ? c.api : (c.api = {});
+    if (Object.keys(normalized).length) api.headers = normalized;
+    else delete api.headers;
+    return normalized;
+  }
+  const provider = entry.format === "legacy-array" ? entry.container[entry.idx] : entry.container[entry.key];
+  const options = provider.options && typeof provider.options === "object" ? provider.options : (provider.options = {});
+  if (Object.keys(normalized).length) options.headers = normalized;
+  else delete options.headers;
+  return normalized;
+}
+
+export async function syncProvider(cfg, provider, { dialect, selected, timeoutMs, headerPreset } = {}) {
   const { fetchModels } = await import("./providers/index.mjs");
   if (!provider.baseURL) {
     throw new Error(`provider ${provider.id} 没有 config.api.baseUrl，当前配置无法通过模型接口同步`);
   }
-  const res = await fetchModels(provider.baseURL, provider.apiKey, { dialect, timeoutMs });
+  const res = await fetchModels(provider.baseURL, provider.apiKey, { dialect, headers: provider.headers, headerPreset, timeoutMs });
   if (!res.ok) return res;
   const merge = mergeFetchedModels(cfg, provider.key, res.models, { selected });
   return { ok: true, dialect: res.dialect, total: res.models.length, added: merge.added, models: res.models };

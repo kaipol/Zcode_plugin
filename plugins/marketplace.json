@@ -1,0 +1,18 @@
+{
+  "name": "zcode-suite-plugins",
+  "plugins": [
+    {
+      "name": "provider-error-continue",
+      "source": "./provider-error-continue",
+      "version": "0.1.0",
+      "description": "Continue ZCode responses after retryable provider errors.",
+      "displayName": "Provider Error Auto Continue",
+      "displayName_i18n": {
+        "zh-CN": "供应商错误自动继续"
+      },
+      "description_i18n": {
+        "zh-CN": "仅在 ZCode 响应因可重试的供应商故障终止时自动继续；认证、计费、配额及无效请求错误不触发。"
+      }
+    }
+  ]
+}

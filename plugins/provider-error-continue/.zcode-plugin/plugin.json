@@ -1,0 +1,9 @@
+{
+  "name": "provider-error-continue",
+  "version": "0.1.0",
+  "description": "Continue ZCode responses after retryable provider errors.",
+  "author": {
+    "name": "ZCode"
+  },
+  "hooks": "./hooks/hooks.json"
+}

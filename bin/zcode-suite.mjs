@@ -5,8 +5,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
-import { OS as platform, zcodeProviderConfigPath, findZcodeInstall } from "../src/core/platform.mjs";
+import { OS as platform, zcodeProviderConfigPath, findZcodeInstall, isZcodeRunning, forceCloseZcode } from "../src/core/platform.mjs";
 import { FEATURES, FEATURE_ORDER } from "../src/core/features.mjs";
+import { headerPresetList, mergeHeaderMaps, parseHeaderSpec, presetHeaders } from "../src/headers.mjs";
 
 const VERSION = "1.0.0";
 
@@ -16,10 +17,24 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--resources") opts.resources = argv[++i];
-    else if (a === "--provider") opts.provider = argv[++i];
+    else if (a === "--provider") {
+      const value = argv[++i];
+      if (!value || value.startsWith("--")) throw new Error("--provider requires a value");
+      opts.provider = value;
+    }
     else if (a === "--dialect") opts.dialect = argv[++i];
+    else if (a === "--header-preset") {
+      const value = argv[++i];
+      if (!value || value.startsWith("--")) throw new Error("--header-preset requires a value");
+      opts.headerPreset = value;
+    } else if (a === "--header") {
+      const value = argv[++i];
+      if (!value || value.startsWith("--")) throw new Error("--header requires a value in Name: value form");
+      (opts.headers ||= []).push(value);
+    } else if (a === "--clear-headers") opts.clearHeaders = true;
     else if (a === "--only") opts.only = argv[++i];
     else if (a === "--force") opts.force = true;
+    else if (a === "--remove") opts.remove = true;
     else if (a === "--dry-run") opts.dryRun = true;
     else if (a === "--force-close") opts.forceClose = true;
     else if (a === "--no-watch") opts.noWatch = true;
@@ -55,15 +70,21 @@ const HELP = `zcode-suite v${VERSION} — ZCode 桌面版统一插件（model-hu
   doctor      深度只读体检，失败时生成兼容性报告
   ensure      一次性自愈检查（触发器内部调用；快路径仅一次 stat）
   sync        用户空间模型同步（不修改 app.asar，更新免疫）
+  headers     为供应商设置请求头预设/自定义请求头（写入 provider_config.json）
+  model-rules 更新内置模型智能配置并将 revision 固定为 9999（每次 install 自动执行；
+              同步当前缓存及旧 999999 pin。--remove 恢复，--dry-run 预览）
   watch       仅注册自动修复触发器
   unwatch     卸载自动修复触发器
 
 选项:
   --resources <dir>   显式指定 ZCode 的 resources 目录
   --only <feature>    install/remove 的目标特性（${FEATURE_IDS}）
-  --provider <id>     sync 目标供应商（id/名称）；--list 先列出
+  --provider <id>     sync/headers 目标；install 写入预设时使用
   --dialect <name>    openai | anthropic | gemini（默认 auto）
-  --force-close       安装/还原前强制关闭 ZCode（默认拒绝在运行时写入）
+  --header-preset <n> none | codex | claude-code | gemini-cli | cursor | aider | continue
+  --header <N:V>      headers 命令或 install 写入；sync 时仅本次覆盖（可重复）
+  --clear-headers     清空供应商请求头（headers 或 install 命令）
+  --force-close       install/restore/headers 写入前强制关闭 ZCode（默认拒绝在运行时写入）
   --force             restore 时覆盖"未知状态"保护
   --no-watch          install 时跳过自动修复触发器
   --no-skill          install 时跳过 skill/command 部署
@@ -74,18 +95,57 @@ const HELP = `zcode-suite v${VERSION} — ZCode 桌面版统一插件（model-hu
 示例:
   zcode-suite install                 # 一键安装全部特性
   zcode-suite install --only sessionrewind
+  zcode-suite install --provider my-provider --header-preset codex
   zcode-suite remove --only modelhub
   zcode-suite sync --list
   zcode-suite status
 `;
 
+// Applies (or with --remove strips) the suite's builtin intelligent-config
+// model rules. install() already runs the apply on every pass — this command
+// exists for a standalone re-apply after a ZCode update restored the file,
+// without a full asar install.
+async function cmdModelRules(opts) {
+  mustNode18();
+  if (!opts.dryRun && isZcodeRunning()) {
+    if (!opts.forceClose) throw new Error("ZCode 正在运行。请先退出 ZCode，或使用 --force-close。");
+    if (!forceCloseZcode()) throw new Error("无法退出 ZCode 进程，已放弃。");
+  }
+  const mod = await import("../src/patch/builtin-model-rules.mjs");
+  const r = opts.remove
+    ? mod.removeBuiltinModelRules({ resourcesOverride: opts.resources, dryRun: opts.dryRun })
+    : mod.applyBuiltinModelRules({ resourcesOverride: opts.resources, dryRun: opts.dryRun });
+  if (!r.ok) throw new Error(r.error || "model-rules 操作失败");
+  console.log(`[${r.noop ? "i" : "√"}] ${r.note}`);
+  if (!r.noop && !opts.dryRun) console.log("    完全退出并重启 ZCode 后生效。");
+}
+
 async function cmdInstall(opts) {
+  const configureHeaders = opts.headerPreset !== undefined || opts.clearHeaders || (opts.headers && opts.headers.length);
+  if (configureHeaders) {
+    if (!opts.provider) throw new Error("install 请求头设置需要 --provider <id>");
+    if (opts.headerPreset !== undefined) presetHeaders(opts.headerPreset);
+    for (const spec of opts.headers || []) parseHeaderSpec(spec);
+    const { readConfig, listProviders } = await import("../src/config.mjs");
+    const cfg = readConfig(zcodeProviderConfigPath());
+    if (!cfg) throw new Error(`未找到 ${zcodeProviderConfigPath()}`);
+    const want = String(opts.provider).toLowerCase();
+    const matches = listProviders(cfg).filter((p) =>
+      String(p.id).toLowerCase().includes(want) ||
+      String(p.name).toLowerCase().includes(want) ||
+      String(p.baseURL || "").toLowerCase().includes(want),
+    );
+    if (matches.length !== 1) throw new Error(matches.length
+      ? `"${opts.provider}" 匹配多个供应商，请改用更精确的 provider id`
+      : `找不到匹配 "${opts.provider}" 的供应商；用 sync --list 查看`);
+  }
   const { install } = await import("../src/patch/apply.mjs");
   const res = await install({
     resourcesOverride: opts.resources,
     forceClose: opts.forceClose,
     only: opts.only || null,
   });
+  if (configureHeaders) await cmdHeaders(opts);
   if (res.noop) {
     console.log(`[i] ${res.note}`);
   } else {
@@ -168,6 +228,47 @@ async function cmdBackfillReasoning(opts) {
   console.log("    完全退出并重启 ZCode 后生效。");
 }
 
+async function cmdHeaders(opts) {
+  if (opts.list && !opts.provider) {
+    const rows = headerPresetList().map(({ name, headers }) => ({ name, headers: Object.keys(headers) }));
+    if (opts.json) console.log(JSON.stringify(rows, null, 2));
+    else for (const row of rows) console.log(`  ${row.name}: ${row.headers.length ? row.headers.join(", ") : "（无）"}`);
+    return;
+  }
+  if (!opts.provider) throw new Error("headers 需要 --provider <id>；用 headers --list 查看可用预设");
+  const { readConfig, listProviders, setProviderHeaders, writeConfigAtomic } = await import("../src/config.mjs");
+  const cfgPath = zcodeProviderConfigPath();
+  const cfg = readConfig(cfgPath);
+  if (!cfg) throw new Error(`未找到 ${cfgPath}`);
+  const providers = listProviders(cfg);
+  const want = String(opts.provider).toLowerCase();
+  const targets = providers.filter((p) =>
+    String(p.id).toLowerCase().includes(want) ||
+    String(p.name).toLowerCase().includes(want) ||
+    String(p.baseURL || "").toLowerCase().includes(want),
+  );
+  if (!targets.length) throw new Error(`找不到匹配 "${opts.provider}" 的供应商；用 sync --list 查看`);
+  if (targets.length > 1) throw new Error(`"${opts.provider}" 匹配多个供应商，请改用更精确的 provider id`);
+  const provider = targets[0];
+  const changed = opts.clearHeaders || opts.headerPreset !== undefined || (opts.headers && opts.headers.length);
+  if (!changed) {
+    const names = Object.keys(provider.headers || {});
+    console.log(`${provider.id} 当前请求头: ${names.length ? names.join(", ") : "（无）"}`);
+    return;
+  }
+  let headers = opts.headerPreset !== undefined ? presetHeaders(opts.headerPreset) : (opts.clearHeaders ? {} : provider.headers || {});
+  for (const spec of opts.headers || []) headers = mergeHeaderMaps(headers, parseHeaderSpec(spec));
+  if (isZcodeRunning()) {
+    if (!opts.forceClose) throw new Error("ZCode 正在运行。请先退出 ZCode，或使用 --force-close 后再写入请求头配置。");
+    if (!forceCloseZcode()) throw new Error("无法退出 ZCode 进程，已放弃写入。");
+  }
+  setProviderHeaders(cfg, provider.key, headers);
+  writeConfigAtomic(cfg, cfgPath);
+  const preset = opts.headerPreset === undefined ? "保留当前" : opts.headerPreset;
+  console.log(`[√] 已更新 ${provider.id} 请求头（预设: ${preset}；${Object.keys(headers).length} 个头）`);
+  console.log(`    配置备份: ${cfgPath}.model-hub.bak`);
+}
+
 async function cmdSync(opts) {
   mustNode18();
   const { readConfig, listProviders, writeConfigAtomic, syncProvider } = await import("../src/config.mjs");
@@ -220,7 +321,9 @@ async function cmdSync(opts) {
 
   for (const p of targets) {
     process.stdout.write(`→ ${p.id} (${p.baseURL}) ... `);
-    const r = await syncProvider(cfg, p, { dialect: opts.dialect });
+    const requestHeaders = (opts.headers || []).map(parseHeaderSpec);
+    const requestProvider = { ...p, headers: mergeHeaderMaps(p.headers, ...requestHeaders) };
+    const r = await syncProvider(cfg, requestProvider, { dialect: opts.dialect, headerPreset: opts.headerPreset });
     if (!r.ok) {
       console.log("失败");
       console.error(`   ${r.error}`);
@@ -341,7 +444,14 @@ async function cmdUnwatch(opts) {
 }
 
 async function main() {
-  const { opts, cmd } = parseArgs(process.argv.slice(2));
+  let parsed;
+  try {
+    parsed = parseArgs(process.argv.slice(2));
+  } catch (e) {
+    console.error(`[x] ${e.message}`);
+    process.exit(2);
+  }
+  const { opts, cmd } = parsed;
   if (opts.version) return console.log(VERSION);
   if (opts.help || !cmd) return console.log(HELP);
   try {
@@ -350,6 +460,8 @@ async function main() {
     else if (cmd === "remove") await cmdRemove(opts);
     else if (cmd === "ensure") await cmdEnsure(opts);
     else if (cmd === "sync") await cmdSync(opts);
+    else if (cmd === "headers") await cmdHeaders(opts);
+    else if (cmd === "model-rules") await cmdModelRules(opts);
     else if (cmd === "backfill-reasoning") await cmdBackfillReasoning(opts);
     else if (cmd === "status") await cmdStatus(opts);
     else if (cmd === "doctor") await cmdDoctor(opts);

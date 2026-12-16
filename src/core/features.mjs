@@ -47,11 +47,11 @@ export const FEATURES = {
 
 // Renderer payload version baked into the zcode+ script (inject.js reads it
 // as globalThis.__zcodePlusControllerVersion; "asar" lineage kept for logs).
-export const ZCODEPLUS_RENDERER_VERSION = "1.3.2-asar.suite-1.0.0";
+export const ZCODEPLUS_RENDERER_VERSION = "1.3.2-asar.suite-1.0.1";
 // Version stamped at the top of the session-rewind renderer payload (read as
 // globalThis.__zcodeSessionRewindVersion). Bumped when the injected UI changes
 // shape so a stale runtime instance is replaced on re-injection.
-export const SESSIONREWIND_RENDERER_VERSION = "1.1.0-suite";
+export const SESSIONREWIND_RENDERER_VERSION = "1.2.1-suite";
 
 export function canonicalFeatures(ids) {
   const set = new Set(ids);

@@ -1,8 +1,7 @@
 // `ensure` — the auto-repair state machine, unified for both features.
-// Designed as a one-shot process: fast path is a single stat()
-// (microseconds); hashing happens only when stats drift; patching only when
-// ZCode actually updated AND is not running. All dependencies are injectable
-// for tests.
+// Designed as a one-shot process: the asar fast path is a single stat();
+// builtin model rules are checked independently, because updates can replace
+// that JSON without changing the archive. Writes defer while ZCode is running.
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -15,6 +14,7 @@ import {
 import { sha256File } from "../core/verify.mjs";
 import { FEATURE_ORDER } from "../core/features.mjs";
 import { discoverTargets, sentinelsPresent } from "../patch/discover-targets.mjs";
+import { applyBuiltinModelRules } from "../patch/builtin-model-rules.mjs";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -30,6 +30,27 @@ function sameStat(a, st) {
 export async function runEnsure(ctx) {
   const { asarPath, isRunning = () => false, waitStableMs = 1500, allowPatch = true } = ctx;
   const result = { action: "unknown" };
+  const ensureBuiltinRules = () => {
+    try {
+      const options = { resourcesOverride: path.dirname(asarPath) };
+      const preview = applyBuiltinModelRules({ ...options, dryRun: true });
+      if (preview.noop) {
+        if (allowPatch) clearPending();
+        return result;
+      }
+      if (!allowPatch) return { ...result, action: "needs-patch", detail: preview };
+      if (isRunning()) {
+        writePending({ reason: "zcode-running", asarPath });
+        return { ...result, action: "deferred-running" };
+      }
+      const detail = applyBuiltinModelRules(options);
+      clearPending();
+      return { ...result, action: "reconfigured", detail };
+    } catch (e) {
+      if (allowPatch) writePending({ reason: "model-rules-failed", asarPath, error: e.message });
+      return { ...result, action: "failed", error: e.message };
+    }
+  };
 
   if (!fs.existsSync(asarPath)) {
     result.action = "no-app";
@@ -47,8 +68,7 @@ export async function runEnsure(ctx) {
   // Fast path: size+mtime still match the recorded patched state.
   if (m && m.patchedStat && sameStat(m.patchedStat, st)) {
     result.action = "ok";
-    clearPending();
-    return result;
+    return ensureBuiltinRules();
   }
 
   // Hash once to distinguish mtime drift from a real change.
@@ -64,8 +84,7 @@ export async function runEnsure(ctx) {
     m.patchedStat = statSnapshot(st);
     saveManifest(m);
     result.action = "ok";
-    clearPending();
-    return result;
+    return ensureBuiltinRules();
   }
 
   // Hash changed: debounce — if it changes again quickly, an update is
@@ -115,8 +134,7 @@ export async function runEnsure(ctx) {
     };
     saveManifest(updated);
     result.action = "ok";
-    clearPending();
-    return result;
+    return ensureBuiltinRules();
   }
 
   if (!allowPatch) {

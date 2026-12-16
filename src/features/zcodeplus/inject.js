@@ -30,14 +30,17 @@ Icons adapted from Lucide v1.8.0 (Sparkles, LoaderCircle, Undo2, X), ISC License
     '[data-testid="v4-composer-input"]',
     '[data-testid="chat-input"]',
   ];
-  const MODE_ANCHOR_SELECTORS = [
-    '[data-testid="chat-mode-select-trigger"]',
-    '[data-testid="chat-thought-level-select-trigger"]',
-    '[data-testid="chat-attachment-button"]',
-    '[data-testid="v4-composer-cua-entry"]',
-    '[data-testid="chat-send-button"]',
-    '[data-testid="v4-composer-send"]',
+  // 注入容器取 ZCode 工具行自带的左侧工具组,与"当前渲染了哪些控件"无关。
+  // 不能再用 testid 锚点:模式切换、推理档位、cua 入口都按当前模型条件渲染,
+  // 锚点会随之漂移,兜底更会插到任意祖先的最后一个按钮前。
+  const HOST_SELECTORS = [
+    '[data-composer-leading-content]',
+    '[data-composer-leading-actions]',
   ];
+  const SLOT_ATTR = "data-zcode-composer-slot";
+  // 注入按钮组内的固定次序:回退(10) → 撤销(20) → 增强(30)。
+  const SLOT = 30;
+  const UNDO_SLOT = 20;
   const MODEL_LABEL_SELECTORS = [
     '[data-testid="chat-model-select-trigger"]',
     '[data-testid="v4-model-config"]',
@@ -52,7 +55,7 @@ Icons adapted from Lucide v1.8.0 (Sparkles, LoaderCircle, Undo2, X), ISC License
 
   // ---- 设置（仅模式与手动连接配置；自动凭据由控制器运行时读取，不落页面）----
   function defaultSettings() {
-    return { mode: "auto", enhanceMode: "workbuddy", customTemplate: "", baseUrl: "", apiKey: "", model: "", protocol: "chat", omitStore: false, thinking: { enabled: false, effort: "medium" } };
+    return { mode: "auto", enhanceMode: "workbuddy", customTemplate: "", baseUrl: "", apiKey: "", model: "", protocol: "chat", omitStore: false, headerPreset: "none", headers: {}, thinking: { enabled: false, effort: "medium" } };
   }
   function loadSettings() {
     const base = defaultSettings();
@@ -70,6 +73,8 @@ Icons adapted from Lucide v1.8.0 (Sparkles, LoaderCircle, Undo2, X), ISC License
         model: typeof p.model === "string" ? p.model.trim() : base.model,
         protocol: ["responses", "chat", "anthropic"].includes(p.protocol) ? p.protocol : base.protocol,
         omitStore: p.omitStore === true,
+        headerPreset: typeof p.headerPreset === "string" ? p.headerPreset : base.headerPreset,
+        headers: p.headers && typeof p.headers === "object" && !Array.isArray(p.headers) ? p.headers : base.headers,
         thinking: p.thinking && typeof p.thinking === "object" ? {
           enabled: p.thinking.enabled === true,
           effort: ["low", "medium", "high"].includes(p.thinking.effort) ? p.thinking.effort : "medium",
@@ -117,7 +122,7 @@ Icons adapted from Lucide v1.8.0 (Sparkles, LoaderCircle, Undo2, X), ISC License
     // manualOverride：设置面板传入表单当前值（未保存即生效）；null 表示显式走自动模式
     const manual = manualOverride !== undefined ? manualOverride
       : s.mode === "manual"
-        ? { baseUrl: s.baseUrl, apiKey: s.apiKey, model: s.model, protocol: s.protocol, omitStore: s.omitStore }
+        ? { baseUrl: s.baseUrl, apiKey: s.apiKey, model: s.model, protocol: s.protocol, omitStore: s.omitStore, headerPreset: s.headerPreset, headers: s.headers }
         : null;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -148,6 +153,22 @@ Icons adapted from Lucide v1.8.0 (Sparkles, LoaderCircle, Undo2, X), ISC License
     const r = el.getBoundingClientRect();
     return r.width > 0 && r.height > 0;
   }
+  // ZCode 量工具行宽度时会 cloneNode 整条工具行、临时插进 DOM 再删掉,副本里连
+  // 我们的按钮一起复制。所以认按钮先在容器内查(容器里只可能是真身),再退回全页;
+  // 容器本身也按文档顺序取第一个,拿到的永远是真实工具行而不是副本。
+  function findOwnButton(id, host) {
+    const own = host ? host.querySelector(`#${id}`) : null;
+    return own || document.getElementById(id);
+  }
+  // 工具行左侧工具组;找不到时退到 composer 自身,绝不落到右侧操作组。
+  function findToolbarHost(scope) {
+    if (!scope) return null;
+    for (const sel of HOST_SELECTORS) {
+      const host = scope.querySelector(sel);
+      if (host) return host;
+    }
+    return scope;
+  }
   function findComposerScope() {
     // 分屏可能有多个 composer：优先包含焦点的，其次最靠下（当前视图主输入区）
     const scopes = [];
@@ -168,8 +189,12 @@ Icons adapted from Lucide v1.8.0 (Sparkles, LoaderCircle, Undo2, X), ISC License
   function findComposerInput() {
     const scope = findComposerScope();
     const root = scope || document;
-    // 先按精确 testid，再在 scope 内找可编辑元素，最后全页启发式（输入区在窗口下部）
+    // 先按精确 testid(本 composer 内优先),再在 scope 内找可编辑元素,最后全页启发式
     for (const sel of INPUT_SELECTORS) {
+      // 分屏时全页 querySelector 会认到另一个窗格的输入框,先在本 composer 内找。
+      const scoped = root.querySelector(sel);
+      if (scoped && isVisible(scoped) && (scoped.tagName === "TEXTAREA" || scoped.isContentEditable)) return scoped;
+      if (root === document) continue;
       const el = document.querySelector(sel);
       if (el && isVisible(el) && (el.tagName === "TEXTAREA" || el.isContentEditable)) return el;
     }
@@ -321,23 +346,27 @@ Icons adapted from Lucide v1.8.0 (Sparkles, LoaderCircle, Undo2, X), ISC License
     return text.replace(/Bearer\s+\S+/gi, "Bearer [redacted]").slice(0, 500);
   }
 
-  // ---- 按钮注入（模式切换右侧；找不到则插到发送按钮前）----
-  function findModeAnchor(scope) {
-    if (!scope) return null;
-    // 依次在 scope 及其上两层容器内找锚点；父层命中时校验锚点归属当前 composer，避免分屏插错面板
-    const containers = [scope, scope.parentElement, scope.parentElement?.parentElement];
-    for (let depth = 0; depth < containers.length; depth++) {
-      const node = containers[depth];
-      if (!node) continue;
-      for (const sel of MODE_ANCHOR_SELECTORS) {
-        const anchor = node.querySelector(sel);
-        if (!anchor || !isVisible(anchor)) continue;
-        if (depth > 0 && anchor.closest(COMPOSER_SELECTORS.join(",")) !== scope) continue;
-        return { anchor, insertAfter: !/send-button|composer-send/.test(sel) };
-      }
-    }
-    return null;
+  // ---- 注入槽位：固定容器 + 固定次序（回退/撤销/增强共用契约）----
+  // 两个脚本各自注入、各自轮询,谁最后 append 谁就在最后;只有按 slot 落位、
+  // 且"已就位就不动"才是幂等的,否则每一轮轮询都会把两个按钮换一次位置。
+  function slotOf(el) {
+    const value = Number(el.getAttribute(SLOT_ATTR));
+    return Number.isFinite(value) ? value : Infinity;
   }
+  function placeInHost(host, el, slot) {
+    const next = [...host.children].find((child) => child !== el && child.hasAttribute(SLOT_ATTR) && slotOf(child) > slot);
+    if (next) host.insertBefore(el, next);
+    else host.appendChild(el);
+  }
+  function isPlaced(host, el, slot) {
+    if (el.parentElement !== host) return false;
+    const slots = [...host.children].filter((child) => child.hasAttribute(SLOT_ATTR));
+    if (!slots.includes(el)) return false;
+    const order = slots.map(slotOf);
+    return order.every((value, i) => i === 0 || order[i - 1] <= value);
+  }
+
+  // ---- 按钮注入（工具行左侧工具组内的固定槽位）----
   function ensureStyles() {
     if (document.getElementById(STYLE_ID)) return;
     const st = document.createElement("style");
@@ -521,7 +550,7 @@ Icons adapted from Lucide v1.8.0 (Sparkles, LoaderCircle, Undo2, X), ISC License
   const requestHistory = [];
   let refreshSettingsActivity = () => {};
   function enhancementInput() {
-    const scope = document.getElementById(BUTTON_ID)?.closest(COMPOSER_SELECTORS.join(","));
+    const scope = findOwnButton(BUTTON_ID)?.closest(COMPOSER_SELECTORS.join(","));
     if (!scope) return buttonInput?.isConnected ? buttonInput : findComposerInput();
     if (buttonInput?.isConnected && scope.contains(buttonInput)) return buttonInput;
     const candidates = [...scope.querySelectorAll('textarea, [contenteditable="true"]')].filter(isVisible);
@@ -556,7 +585,7 @@ Icons adapted from Lucide v1.8.0 (Sparkles, LoaderCircle, Undo2, X), ISC License
   }
   function updateUndoButton() {
     if (disposed) return;
-    const undo = document.getElementById(UNDO_ID);
+    const undo = findOwnButton(UNDO_ID);
     if (!undo) return;
     const state = undoAvailability();
     if (state.restored) lastState = null;
@@ -602,7 +631,7 @@ Icons adapted from Lucide v1.8.0 (Sparkles, LoaderCircle, Undo2, X), ISC License
   function setLoading(on) {
     if (disposed) return;
     loading = on;
-    const b = document.getElementById(BUTTON_ID);
+    const b = findOwnButton(BUTTON_ID);
     if (b) {
       b.dataset.loading = on ? "1" : "0";
       b.title = on ? "增强中，点击停止" : "增强提示词；右键打开设置";
@@ -731,6 +760,20 @@ Icons adapted from Lucide v1.8.0 (Sparkles, LoaderCircle, Undo2, X), ISC License
         </div>
         <datalist id="wb-model-list"></datalist>
         <label class="wb-check"><input data-wb="omitStore" type="checkbox" /><span>Responses 兼容：省略 store（保存策略由服务端决定）</span></label>
+        <div class="wb-fields">
+        <label for="wb-header-preset">请求头预设</label>
+        <select id="wb-header-preset" data-wb="headerPreset">
+          <option value="none">无预设</option>
+          <option value="codex">Codex</option>
+          <option value="claude-code">Claude Code</option>
+          <option value="gemini-cli">Gemini CLI</option>
+          <option value="cursor">Cursor</option>
+          <option value="aider">Aider</option>
+          <option value="continue">Continue</option>
+        </select>
+        </div>
+        <label for="wb-custom-headers">自定义请求头（JSON；覆盖预设）</label>
+        <textarea id="wb-custom-headers" data-wb="headers" placeholder='{"x-custom-header":"value"}'></textarea>
         <label class="wb-check"><input data-wb="thinkingEnabled" type="checkbox" /><span>模型思考模式（推理更深但更慢；自动/手动连接均生效）</span></label>
         <div class="wb-fields">
         <label for="wb-thinking-effort">思考强度</label>
@@ -809,6 +852,8 @@ Icons adapted from Lucide v1.8.0 (Sparkles, LoaderCircle, Undo2, X), ISC License
     q("model").value = s.model;
     q("protocol").value = s.protocol;
     q("omitStore").checked = s.omitStore;
+    q("headerPreset").value = s.headerPreset;
+    q("headers").value = JSON.stringify(s.headers, null, 2);
     q("thinkingEnabled").checked = s.thinking.enabled;
     q("thinkingEffort").value = s.thinking.effort;
     q("thinkingEffort").disabled = !s.thinking.enabled;
@@ -826,8 +871,17 @@ Icons adapted from Lucide v1.8.0 (Sparkles, LoaderCircle, Undo2, X), ISC License
         baseUrl: q("baseUrl").value.trim(), apiKey: q("apiKey").value.trim(),
         model: q("model").value.trim(), protocol: q("protocol").value,
         omitStore: q("omitStore").checked,
+        headerPreset: q("headerPreset").value,
+        headers: parseHeadersField(q("headers").value),
         thinking: { enabled: q("thinkingEnabled").checked, effort: q("thinkingEffort").value },
       };
+    }
+    function parseHeadersField(text) {
+      let value;
+      try { value = text.trim() ? JSON.parse(text) : {}; }
+      catch (error) { throw new Error("请求头 JSON 无效：" + String(error?.message || error)); }
+      if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("请求头必须是 JSON 对象");
+      return value;
     }
     // 拉取模型/测试连接用表单当前值实时请求，无需先保存
     function formManual() {
@@ -835,6 +889,7 @@ Icons adapted from Lucide v1.8.0 (Sparkles, LoaderCircle, Undo2, X), ISC License
       return {
         baseUrl: q("baseUrl").value.trim(), apiKey: q("apiKey").value.trim(),
         model: q("model").value.trim(), protocol: q("protocol").value, omitStore: q("omitStore").checked,
+        headerPreset: q("headerPreset").value, headers: parseHeadersField(q("headers").value),
       };
     }
     const TEMPLATE_EXAMPLE = `你是提示词增强助手。把下面的用户草稿改写成一个更清晰、更具体、更可执行的请求，交给下游编程助手使用。
@@ -862,7 +917,7 @@ Icons adapted from Lucide v1.8.0 (Sparkles, LoaderCircle, Undo2, X), ISC License
     });
     function updateMode() {
       const auto = q("auto").checked;
-      for (const field of ["baseUrl", "apiKey", "model", "protocol"]) q(field).disabled = auto;
+      for (const field of ["baseUrl", "apiKey", "model", "protocol", "headerPreset", "headers"]) q(field).disabled = auto;
       if (auto) {
         q("apiKey").value = "";
         q("apiKey").placeholder = "运行时读取，不保存";
@@ -961,6 +1016,8 @@ Icons adapted from Lucide v1.8.0 (Sparkles, LoaderCircle, Undo2, X), ISC License
       q("model").value = d.model;
       q("protocol").value = d.protocol;
       q("omitStore").checked = d.omitStore;
+      q("headerPreset").value = d.headerPreset;
+      q("headers").value = JSON.stringify(d.headers, null, 2);
       q("thinkingEnabled").checked = d.thinking.enabled;
       q("thinkingEffort").value = d.thinking.effort;
       q("thinkingEffort").disabled = !d.thinking.enabled;
@@ -1005,44 +1062,44 @@ Icons adapted from Lucide v1.8.0 (Sparkles, LoaderCircle, Undo2, X), ISC License
   }
 
   // ---- 按钮生命周期 ----
-  function ensureUndoButton(button) {
-    let undo = document.getElementById(UNDO_ID);
+  function ensureUndoButton(host) {
+    let undo = findOwnButton(UNDO_ID, host);
     if (!undo) {
       undo = document.createElement("button");
       undo.id = UNDO_ID;
       undo.type = "button";
       undo.hidden = true;
+      undo.setAttribute(SLOT_ATTR, String(UNDO_SLOT));
       undo.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 14 4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 0 12h-2"/></svg>';
       undo.addEventListener("click", onUndo);
     }
-    if (undo.nextElementSibling !== button) button.before(undo);
+    if (!isPlaced(host, undo, UNDO_SLOT)) placeInHost(host, undo, UNDO_SLOT);
     updateUndoButton();
-  }
-  function findAnchorFallback(input) {
-    // 兜底：从输入框向上找含可见按钮的容器，插到最后一个按钮前（原 Codex 版策略）
-    let node = input;
-    for (let i = 0; i < 8 && node; i++) {
-      node = node.parentElement;
-      if (!node) break;
-      const btns = [...node.querySelectorAll("button")].filter(isVisible);
-      if (btns.length) return { anchor: btns[btns.length - 1], insertAfter: false };
-    }
-    return null;
   }
   function ensureButton() {
     if (disposed) return;
-    const existing = document.getElementById(BUTTON_ID);
-    if (existing) { ensureUndoButton(existing); return; }
+    const existing = findOwnButton(BUTTON_ID);
+    if (existing) {
+      // 只在自己所属的 composer 里校位:多窗格时跟着焦点换面板同样是"乱跑"。
+      const owner = existing.closest(COMPOSER_SELECTORS.join(","));
+      if (owner && isVisible(owner)) {
+        const host = findToolbarHost(owner);
+        if (host && !isPlaced(host, existing, SLOT)) placeInHost(host, existing, SLOT);
+        if (host) ensureUndoButton(host);
+        return;
+      }
+      existing.remove(); // 所属 composer 已不在:清掉,下面按当前 composer 重新注入
+    }
     buttonInput = findComposerInput();
     if (!buttonInput) return;
-    const scope = findComposerScope();
-    const found = findModeAnchor(scope) || findAnchorFallback(buttonInput);
-    if (!found) return;
+    const host = findToolbarHost(findComposerScope());
+    if (!host) return;
     ensureStyles();
     ensureToast();
     const btn = document.createElement("button");
     btn.id = BUTTON_ID;
     btn.type = "button";
+    btn.setAttribute(SLOT_ATTR, String(SLOT));
     btn.title = "增强提示词；右键打开设置";
     btn.innerHTML = `<span class="wb-enhance-icon" aria-hidden="true">
       <svg class="wb-enhance-sparkles" viewBox="0 0 24 24" focusable="false">
@@ -1058,13 +1115,8 @@ Icons adapted from Lucide v1.8.0 (Sparkles, LoaderCircle, Undo2, X), ISC License
       void onEnhance();
     });
     btn.addEventListener("contextmenu", (ev) => { ev.preventDefault(); openSettings(); });
-    try {
-      if (found.insertAfter) found.anchor.after(btn);
-      else found.anchor.before(btn);
-    } catch {
-      found.anchor.parentNode?.appendChild(btn);
-    }
-    ensureUndoButton(btn);
+    placeInHost(host, btn, SLOT);
+    ensureUndoButton(host);
     setLoading(loading);
   }
 
@@ -1101,7 +1153,8 @@ Icons adapted from Lucide v1.8.0 (Sparkles, LoaderCircle, Undo2, X), ISC License
       clearTimeout(toastTimer);
       for (const remove of listeners.splice(0)) remove();
       document.getElementById(PANEL_ID)?.querySelector('[data-wb="close"]')?.click();
-      for (const id of [BUTTON_ID, UNDO_ID, TOAST_ID, PANEL_ID, STYLE_ID]) document.getElementById(id)?.remove();
+      for (const id of [BUTTON_ID, UNDO_ID]) findOwnButton(id)?.remove();
+      for (const id of [TOAST_ID, PANEL_ID, STYLE_ID]) document.getElementById(id)?.remove();
       lastState = null;
       retainedResult = null;
       refreshSettingsActivity = () => {};

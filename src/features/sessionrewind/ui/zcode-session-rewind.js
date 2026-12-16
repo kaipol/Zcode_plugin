@@ -9,7 +9,13 @@ ZCode 会话回退 / 分支(session rewind)注入脚本 —— zcode-suite 特�
   · 点「回退到此轮之前」在面板内二次确认,确认后自动向输入框写入并发送
     /rewind cascade conversation <messageId> —— 会话回退到该轮之前(工作区文件不改动)。
   · 「分叉新会话」确认后自动发送 /fork —— 从最新工作区检查点分叉出新会话。
-命令由 ZCode 运行时自己执行与持久化,本脚本只做"列历史 + 受信写入 + 自动发送"。
+  · 回退确认里可选「同时清除会话里已显示的『模型已切换』标记」:会话历史里那些
+    ⇄ 分隔线(timeline_event / model_change)不随回退消失——运行时的回退只截断
+    对话,且它把这些标记作为保留消息留在分支上;运行时也没有删除单条历史的命令,
+    本特性又不直接写会话库。因此这里做的是**界面隐藏**:回退前先记下当前显示的
+    标记特征,发送成功后隐藏它们(含之后重渲染出来的同一批),刷新/重启后依然生效;
+    面板底部可「恢复标记」还原显示。会话库中的记录始终保留,不改动。
+命令由 ZCode 运行时自己执行与持久化;本脚本只在会话空闲时写入并发送,避免把回退/分叉控制命令排进生成中的会话队列。
 
 依赖:window.zcodeSessionRewind(preload 注入)。
 */
@@ -25,17 +31,22 @@ ZCode 会话回退 / 分支(session rewind)注入脚本 —— zcode-suite 特�
   const STYLE_ID = `zcode-sr-style-${OWNER}`;
   const TOAST_ID = `zcode-sr-toast-${OWNER}`;
   const POLL_MS = 1200;
+  // 「模型已切换」分隔线:渲染层给这类行打的固定属性(见 out/renderer 的 timelineMarker 行)。
+  const MARKER_SELECTOR = '[data-row-kind="timelineMarker"][data-marker-type="modelChange"]';
+  const MARKER_HIDDEN_ATTR = "data-sr-marker-hidden";
+  const MARKER_STORE_KEY = "zcode-sr-clear-markers-v1";
+  const MARKER_SIG_LIMIT = 300;
+  const MARKER_SESSION_LIMIT = 8;
 
   const COMPOSER_SELECTORS = ['[data-testid="v4-composer"]', '[data-testid="chat-composer"]', '[data-testid="chat-input"]'];
   const INPUT_SELECTORS = ['[data-testid="v4-composer-input"]', '[data-testid="chat-input"]'];
-  const MODE_ANCHOR_SELECTORS = [
-    '[data-testid="chat-mode-select-trigger"]',
-    '[data-testid="chat-thought-level-select-trigger"]',
-    '[data-testid="chat-attachment-button"]',
-    '[data-testid="v4-composer-cua-entry"]',
-    '[data-testid="chat-send-button"]',
-    '[data-testid="v4-composer-send"]',
-  ];
+  // 注入容器取 ZCode 工具行自带的左侧工具组,与"当前渲染了哪些控件"无关。
+  // 不能再用 testid 锚点:模式切换、推理档位、cua 入口都按当前模型条件渲染,
+  // 锚点会随之漂移,兜底更会插到任意祖先的最后一个按钮前。
+  const HOST_SELECTORS = ['[data-composer-leading-content]', '[data-composer-leading-actions]'];
+  const SLOT_ATTR = "data-zcode-composer-slot";
+  // 注入按钮组内的固定次序:回退(10) → 撤销(20) → 增强(30)。
+  const SLOT = 10;
   const SEND_SELECTORS = ['[data-testid="chat-send-button"]', '[data-testid="v4-composer-send"]', 'button[type="submit"]'];
 
   let disposed = false;
@@ -73,6 +84,22 @@ ZCode 会话回退 / 分支(session rewind)注入脚本 —— zcode-suite 特�
     const r = el.getBoundingClientRect();
     return r.width > 0 && r.height > 0;
   }
+  // ZCode 量工具行宽度时会 cloneNode 整条工具行、临时插进 DOM 再删掉,副本里连
+  // 我们的按钮一起复制。所以认按钮先在容器内查(容器里只可能是真身),再退回全页;
+  // 容器本身也按文档顺序取第一个,拿到的永远是真实工具行而不是副本。
+  function findOwnButton(host) {
+    const own = host ? host.querySelector(`#${BUTTON_ID}`) : null;
+    return own || document.getElementById(BUTTON_ID);
+  }
+  // 工具行左侧工具组;找不到时退到 composer 自身,绝不落到右侧操作组。
+  function findToolbarHost(scope) {
+    if (!scope) return null;
+    for (const sel of HOST_SELECTORS) {
+      const host = scope.querySelector(sel);
+      if (host) return host;
+    }
+    return scope;
+  }
   function findComposerScope() {
     const scopes = [];
     for (const sel of COMPOSER_SELECTORS) {
@@ -89,6 +116,10 @@ ZCode 会话回退 / 分支(session rewind)注入脚本 —— zcode-suite 特�
     const scope = findComposerScope();
     const root = scope || document;
     for (const sel of INPUT_SELECTORS) {
+      // 先在本 composer 内找:分屏时全页 querySelector 会认到另一个窗格的输入框。
+      const scoped = root.querySelector(sel);
+      if (scoped && isVisible(scoped) && (scoped.tagName === "TEXTAREA" || scoped.isContentEditable)) return scoped;
+      if (root === document) continue;
       const el = document.querySelector(sel);
       if (el && isVisible(el) && (el.tagName === "TEXTAREA" || el.isContentEditable)) return el;
     }
@@ -212,6 +243,12 @@ ZCode 会话回退 / 分支(session rewind)注入脚本 —— zcode-suite 特�
       #${PANEL_ID} code { font: 12px ui-monospace, monospace; background: rgba(127,127,127,.15);
         padding: 1px 4px; border-radius: 3px; overflow-wrap: anywhere; }
       #${PANEL_ID} :focus-visible { outline: 2px solid light-dark(#2773c7,#88bfff); outline-offset: 2px; }
+      #${PANEL_ID} .sr-check { display: flex; align-items: flex-start; gap: 8px; margin: 10px 0 2px;
+        padding: 9px 10px; border: 1px solid rgba(127,127,127,.3); border-radius: 7px; cursor: pointer; }
+      #${PANEL_ID} .sr-check input { margin: 2px 0 0; flex: 0 0 auto; accent-color: light-dark(#2773c7,#88bfff); }
+      #${PANEL_ID} .sr-check small { display: block; margin-top: 3px; color: light-dark(#666,#bbb); font-size: 11px; }
+      /* 被「清除」的模型切换分隔线:只做界面隐藏,行仍在 DOM 里(React 管理的节点不能直接摘除)。 */
+      [${MARKER_HIDDEN_ATTR}="1"] { display: none !important; }
     `;
     document.head.appendChild(st);
   }
@@ -259,8 +296,7 @@ ZCode 会话回退 / 分支(session rewind)注入脚本 —— zcode-suite 特�
     }
     return null;
   }
-  // 同一个按钮在生成中会变成"停止"。自动发送绝不能盲点:先看会话是否正在生成,
-  // 再看按钮可访问名。命中停止就跳过点击、改走受信 Enter(生成中发送由运行时排队)。
+  // 同一个按钮在生成中会变成"停止"。回退/分叉是控制命令,不能排队到生成结束后执行。
   function isGenerating() {
     const pane = findSessionPane() || document;
     for (const el of pane.querySelectorAll('[data-running="true"]')) {
@@ -272,9 +308,9 @@ ZCode 会话回退 / 分支(session rewind)注入脚本 —— zcode-suite 特�
     const label = `${btn.getAttribute("aria-label") || ""} ${btn.getAttribute("title") || ""}`;
     return /stop|中止|停止|中断/i.test(label);
   }
-  // 自动发送:① 空闲时点击可用的发送按钮;② 其余情况(生成中/按钮不可用)走主进程
-  // 受信 Enter。每步都以"命令已不在输入框里"为准判断是否真的发出,避免假成功。
+  // 自动发送只适用于空闲会话,且必须确认发送按钮可用;不使用 Enter 兜底,避免队列滞留。
   async function runSlashCommand(command) {
+    if (isGenerating()) throw new Error("当前会话正在生成中,回退/分叉命令不会排队;请等待当前任务完成后重试");
     const input = findComposerInput();
     if (!input) throw new Error("未找到输入框");
     input.focus({ preventScroll: true });
@@ -288,21 +324,44 @@ ZCode 会话回退 / 分支(session rewind)注入脚本 —— zcode-suite 特�
       throw new Error("输入框未接受命令,请手动粘贴:" + command);
     }
     const leftComposer = () => composerText() !== commandText;
-    if (!isGenerating()) {
-      let btn = null;
-      await waitUntil(() => {
-        const b = findSendButton();
-        btn = b && !isStopButton(b) ? b : null;
-        return !!btn;
-      }, 1500);
-      if (btn) {
-        btn.click();
-        if (await waitUntil(leftComposer, 1500)) return { sent: true, via: "button" };
-      }
+    const rejectIfGenerating = () => {
+      if (isGenerating()) throw new Error("会话已开始生成,命令未发送且仍在输入框中;删除命令后重试");
+    };
+    rejectIfGenerating();
+    let btn = null;
+    await waitUntil(() => {
+      const b = findSendButton();
+      btn = b && !isStopButton(b) ? b : null;
+      return !!btn;
+    }, 1500);
+    rejectIfGenerating();
+    if (!btn) throw new Error("未找到可用发送按钮,命令仍在输入框中;请检查后手动发送或删除");
+    btn.click();
+    if (await waitUntil(leftComposer, 1500)) return { sent: true, via: "button" };
+    rejectIfGenerating();
+    throw new Error("发送按钮未能确认命令已离开输入框;请检查输入框后再操作");
+  }
+
+  // 输入框清空只表示发送成功;必须看到运行时提交了新的分支才算回退完成。
+  async function rewindConversation(sessionId, messageId) {
+    const before = await clientRequest("listTurns", { sessionId });
+    if (!before.turns.some((turn) => turn.messageId === messageId && turn.visible)) {
+      throw new Error("所选轮次已不在当前分支,请刷新后重试");
     }
-    await clientRequest("submit");
-    if (await waitUntil(leftComposer, 1500)) return { sent: true, via: "enter" };
-    throw new Error("命令已写入输入框但未能自动发送,请手动按 Enter 发送");
+    if (currentSessionId() !== sessionId) throw new Error("当前会话已切换,请重新打开回退面板");
+    await runSlashCommand(`/rewind cascade conversation ${messageId}`);
+    const deadline = Date.now() + 10000;
+    while (!disposed) {
+      const after = await clientRequest("listTurns", { sessionId });
+      if (after.session.targetMessageId === messageId &&
+          after.session.branchGeneration > before.session.branchGeneration &&
+          after.turns.some((turn) => turn.messageId === messageId && !turn.visible)) {
+        return;
+      }
+      if (Date.now() >= deadline) break;
+      await new Promise((resolve) => setTimeout(resolve, 150));
+    }
+    throw new Error("命令已发送,但未确认实际回退;请重新安装 zcode-suite 并重启 ZCode 后重试");
   }
 
   function escapeHtml(s) {
@@ -310,6 +369,137 @@ ZCode 会话回退 / 分支(session rewind)注入脚本 —— zcode-suite 特�
   }
   function fmtTime(ms) {
     try { return new Date(ms).toLocaleString(); } catch { return ""; }
+  }
+
+  // ---- 「模型已切换」标记清除(仅界面隐藏,不改会话库) ----
+  // 这些分隔线是 timeline_event/model_change 消息,运行时回退时会保留在分支上,
+  // 也没有删除单条历史的命令。这里按"回退前捕获到的显示特征"隐藏对应行:
+  //   · 特征 = 行的文字(含 → 时拆成左右两段,并保留一组模型关键词做宽松匹配);
+  //   · 存在 localStorage(按会话),刷新/重启/重新渲染后持续生效;
+  //   · 同一会话只隐藏捕获过的那几类标记,之后新产生的切换标记照常显示。
+  function normalizeMarkerText(s) {
+    return String(s || "").replace(/\s*→\s*/g, " → ").replace(/\s+/g, " ").trim();
+  }
+  function markerSignature(text) {
+    const t = normalizeMarkerText(text);
+    if (!t) return null;
+    const i = t.indexOf(" → ");
+    if (i < 0) return { t };
+    return { l: t.slice(0, i).trim(), r: t.slice(i + 3).trim() };
+  }
+  function sigKey(sig) {
+    return sig.l !== undefined ? `p|${sig.l}|${sig.r}` : `t|${sig.t}`;
+  }
+  function sigTokens(s) {
+    return normalizeMarkerText(s).split(" ").filter((w) => w.length >= 4 && /[A-Za-z0-9]/.test(w));
+  }
+  // 精确匹配整行文字;不中时退回"两侧模型关键词都在"的宽松匹配,
+  // 以容忍显示名/界面语言带来的措辞差异。
+  function sigMatchesRowText(sig, text) {
+    const t = normalizeMarkerText(text);
+    if (!t) return false;
+    if (sig.l === undefined) return t === sig.t;
+    if (t === `${sig.l} → ${sig.r}`) return true;
+    if (!t.includes("→")) return false;
+    const left = sigTokens(sig.l), right = sigTokens(sig.r);
+    if (!left.length || !right.length) return false;
+    return left.every((w) => t.includes(w)) && right.every((w) => t.includes(w));
+  }
+
+  let markerStore = null;
+  function loadMarkerStore() {
+    if (markerStore) return markerStore;
+    let parsed = null;
+    try { parsed = JSON.parse(localStorage.getItem(MARKER_STORE_KEY) || "null"); } catch { parsed = null; }
+    markerStore = parsed && typeof parsed === "object" && parsed.sessions && typeof parsed.sessions === "object"
+      ? { v: 1, pref: parsed.pref !== false, sessions: parsed.sessions }
+      : { v: 1, pref: true, sessions: {} };
+    return markerStore;
+  }
+  function saveMarkerStore() {
+    const store = loadMarkerStore();
+    const entries = Object.entries(store.sessions).sort((a, b) => (b[1].at || 0) - (a[1].at || 0));
+    for (const [sid] of entries.slice(MARKER_SESSION_LIMIT)) delete store.sessions[sid];
+    try { localStorage.setItem(MARKER_STORE_KEY, JSON.stringify(store)); } catch {}
+  }
+  function markerPref() {
+    return loadMarkerStore().pref !== false;
+  }
+  function setMarkerPref(on) {
+    loadMarkerStore().pref = !!on;
+    saveMarkerStore();
+  }
+  function storedSigs(sessionId) {
+    const entry = sessionId ? loadMarkerStore().sessions[sessionId] : null;
+    return entry && Array.isArray(entry.sigs) ? entry.sigs : [];
+  }
+  function countStoredSigs(sessionId) {
+    return storedSigs(sessionId).length;
+  }
+  // 捕获当前会话窗口里已渲染出来的标记(回退前调用,此时行还在)。
+  function captureMarkerSigs() {
+    const pane = findSessionPane() || document;
+    const sigs = [];
+    const seen = new Set();
+    for (const el of pane.querySelectorAll(MARKER_SELECTOR)) {
+      const sig = markerSignature(el.textContent);
+      if (!sig) continue;
+      const key = sigKey(sig);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      sigs.push(sig);
+    }
+    return sigs;
+  }
+  function mergeMarkerSigs(sessionId, sigs) {
+    if (!sessionId || !sigs.length) return 0;
+    const store = loadMarkerStore();
+    const entry = store.sessions[sessionId] || (store.sessions[sessionId] = { sigs: [], at: 0 });
+    const known = new Set((entry.sigs || []).map(sigKey));
+    let added = 0;
+    for (const sig of sigs) {
+      const key = sigKey(sig);
+      if (known.has(key)) continue;
+      known.add(key);
+      entry.sigs.push(sig);
+      added++;
+    }
+    if (entry.sigs.length > MARKER_SIG_LIMIT) entry.sigs.splice(0, entry.sigs.length - MARKER_SIG_LIMIT);
+    entry.at = Date.now();
+    saveMarkerStore();
+    return added;
+  }
+  // 把当前会话里匹配到已存特征的标记行隐藏,返回新隐藏的行数。
+  function applyMarkerHiding(sessionId) {
+    const sigs = storedSigs(sessionId);
+    if (!sigs.length) return 0;
+    const pane = findSessionPane() || document;
+    let hidden = 0;
+    for (const el of pane.querySelectorAll(MARKER_SELECTOR)) {
+      if (el.getAttribute(MARKER_HIDDEN_ATTR) === "1") continue;
+      if (sigs.some((sig) => sigMatchesRowText(sig, el.textContent))) {
+        el.setAttribute(MARKER_HIDDEN_ATTR, "1");
+        hidden++;
+      }
+    }
+    return hidden;
+  }
+  function restoreMarkers(sessionId) {
+    const store = loadMarkerStore();
+    const n = countStoredSigs(sessionId);
+    if (sessionId && store.sessions[sessionId]) {
+      delete store.sessions[sessionId];
+      saveMarkerStore();
+    }
+    for (const el of document.querySelectorAll(`[${MARKER_HIDDEN_ATTR}="1"]`)) el.removeAttribute(MARKER_HIDDEN_ATTR);
+    return n;
+  }
+  // 兜底清扫:面板未开、会话切换、React 重渲染后都由它把已清除的标记重新隐藏。
+  function sweepModelMarkers() {
+    if (disposed) return;
+    const sid = currentSessionId();
+    if (!sid || !countStoredSigs(sid)) return;
+    applyMarkerHiding(sid);
   }
 
   // ---- 会话窗口内的模态面板 ----
@@ -361,7 +551,7 @@ ZCode 会话回退 / 分支(session rewind)注入脚本 —— zcode-suite 特�
     const onResize = () => positionOverlay();
     positionOverlay();
     window.addEventListener("resize", onResize);
-    document.getElementById(BUTTON_ID)?.setAttribute("data-open", "1");
+    findOwnButton()?.setAttribute("data-open", "1");
 
     let data = null;
     let tab = "active";         // "active"(当前分支) | "hidden"(已隐藏子面板)
@@ -374,7 +564,7 @@ ZCode 会话回退 / 分支(session rewind)注入脚本 —— zcode-suite 特�
       window.removeEventListener("resize", onResize);
       document.removeEventListener("keydown", onKey, true);
       document.removeEventListener("pointerdown", onOutside, true);
-      document.getElementById(BUTTON_ID)?.setAttribute("data-open", "0");
+      findOwnButton()?.setAttribute("data-open", "0");
       panelCleanup = null;
     }
     function onKey(ev) {
@@ -464,13 +654,23 @@ ZCode 会话回退 / 分支(session rewind)注入脚本 —— zcode-suite 特�
         }
       }
 
+      const clearedCount = countStoredSigs(sessionId);
       footer.innerHTML = `
         <span class="sr-status" data-sr="status"></span>
+        ${clearedCount ? `<button data-sr="restoreMarkers" type="button" title="恢复显示被隐藏的「模型已切换」标记">恢复标记 (${clearedCount})</button>` : ""}
         <button data-sr="reload" type="button">刷新</button>
         <button data-sr="fork" type="button">分叉新会话</button>`;
       footer.querySelector('[data-sr="reload"]').addEventListener("click", () => void loadTurns());
       footer.querySelector('[data-sr="fork"]').addEventListener("click", () => startFork());
-      setStatus(tab === "hidden" ? `已隐藏 ${hidden.length} 轮` : `当前分支可回退 ${active.length} 轮`);
+      footer.querySelector('[data-sr="restoreMarkers"]')?.addEventListener("click", () => {
+        const n = restoreMarkers(sessionId);
+        render();
+        toast(n ? `已恢复显示 ${n} 个模型切换标记` : "没有需要恢复的标记", "ok");
+      });
+      setStatus(
+        (tab === "hidden" ? `已隐藏 ${hidden.length} 轮` : `当前分支可回退 ${active.length} 轮`) +
+        (clearedCount ? ` · 已清除 ${clearedCount} 个模型切换标记` : ""),
+      );
     }
 
     function buildTurnRow(turn, { readOnly, tip }) {
@@ -522,20 +722,28 @@ ZCode 会话回退 / 分支(session rewind)注入脚本 —— zcode-suite 特�
       tabsEl.hidden = true;
       body.innerHTML = `
         <h4 class="sr-confirm-title">${confirmSpec.title}</h4>
-        <div class="sr-confirm-lines">${confirmSpec.lines.map((l) => `<p>${l}</p>`).join("")}</div>`;
+        <div class="sr-confirm-lines">${confirmSpec.lines.map((l) => `<p>${l}</p>`).join("")}</div>` +
+        (confirmSpec.markerOption
+          ? `<label class="sr-check"><input type="checkbox" data-sr="clearMarkers"${markerPref() ? " checked" : ""}>
+              <span>同时清除会话里已显示的「模型已切换」标记
+                <small>只隐藏界面上的 ⇄ 分隔线;会话库中的记录保留,可在面板底部「恢复标记」还原。</small>
+              </span>
+            </label>`
+          : "");
       footer.innerHTML = `
         <span class="sr-status" data-sr="status"></span>
         <button data-sr="back" type="button">返回</button>
         <button data-sr="ok" type="button" class="${confirmSpec.danger ? "sr-danger" : "sr-primary"}">${confirmSpec.okText}</button>`;
       const back = footer.querySelector('[data-sr="back"]');
       const ok = footer.querySelector('[data-sr="ok"]');
+      const clearBox = body.querySelector('[data-sr="clearMarkers"]');
       back.addEventListener("click", backToList);
       ok.addEventListener("click", async () => {
         ok.disabled = true;
         back.disabled = true;
         setStatus("正在写入并发送命令...");
         try {
-          await confirmSpec.run();
+          await confirmSpec.run({ clearMarkers: clearBox ? !!clearBox.checked : false });
         } catch (error) {
           ok.disabled = false;
           back.disabled = false;
@@ -553,6 +761,7 @@ ZCode 会话回退 / 分支(session rewind)注入脚本 —— zcode-suite 特�
         title: "确认回退并发送",
         danger: true,
         okText: "回退并自动发送",
+        markerOption: true,
         lines: [
           "会话将回退到这一轮提问<b>之前</b>:",
           `<span class="sr-quote">「${escapeHtml((turn.preview || turn.text || "").slice(0, 90))}」</span>`,
@@ -560,9 +769,23 @@ ZCode 会话回退 / 分支(session rewind)注入脚本 —— zcode-suite 特�
           `确认后自动发送:<code>/rewind cascade conversation ${escapeHtml(turn.messageId.slice(0, 24))}...</code>`,
           warn ? `<span class="sr-warn">${warn}</span>` : "",
         ].filter(Boolean),
-        run: async () => {
-          await runSlashCommand(buildRewindCommand(turn.messageId));
-          toast("已发送回退命令,运行时处理后会刷新会话", "ok");
+        run: async ({ clearMarkers } = {}) => {
+          // 先捕获再发送:命令一旦执行,时间线会重渲染,部分行就不在了。
+          const sigs = clearMarkers ? captureMarkerSigs() : [];
+          if (clearMarkers) setMarkerPref(true);
+          else setMarkerPref(false);
+          await rewindConversation(sessionId, turn.messageId);
+          let hidden = 0;
+          if (clearMarkers && sigs.length) {
+            mergeMarkerSigs(sessionId, sigs);
+            if (currentSessionId() === sessionId) hidden = applyMarkerHiding(sessionId);
+          }
+          toast(
+            hidden
+              ? `已回退到所选轮次之前,并清除 ${hidden} 个模型切换标记`
+              : "已回退到所选轮次之前,可继续发送消息",
+            "ok",
+          );
           close();
         },
       };
@@ -594,49 +817,50 @@ ZCode 会话回退 / 分支(session rewind)注入脚本 —— zcode-suite 特�
     void loadTurns();
   }
 
+  // ---- 注入槽位：固定容器 + 固定次序（回退/撤销/增强共用契约）----
+  // 两个脚本各自注入、各自轮询,谁最后 append 谁就在最后;只有按 slot 落位、
+  // 且"已就位就不动"才是幂等的,否则每一轮轮询都会把两个按钮换一次位置。
+  function slotOf(el) {
+    const value = Number(el.getAttribute(SLOT_ATTR));
+    return Number.isFinite(value) ? value : Infinity;
+  }
+  function placeInHost(host, btn) {
+    const next = [...host.children].find((el) => el !== btn && el.hasAttribute(SLOT_ATTR) && slotOf(el) > SLOT);
+    if (next) host.insertBefore(btn, next);
+    else host.appendChild(btn);
+  }
+  function isPlaced(host, btn) {
+    if (btn.parentElement !== host) return false;
+    const slots = [...host.children].filter((el) => el.hasAttribute(SLOT_ATTR));
+    if (!slots.includes(btn)) return false;
+    const order = slots.map(slotOf);
+    return order.every((value, i) => i === 0 || order[i - 1] <= value);
+  }
+
   // ---- 按钮注入 ----
-  function findModeAnchor(scope) {
-    if (!scope) return null;
-    const containers = [scope, scope.parentElement, scope.parentElement?.parentElement];
-    for (let depth = 0; depth < containers.length; depth++) {
-      const node = containers[depth];
-      if (!node) continue;
-      for (const sel of MODE_ANCHOR_SELECTORS) {
-        const anchor = node.querySelector(sel);
-        if (!anchor || !isVisible(anchor)) continue;
-        if (depth > 0 && anchor.closest(COMPOSER_SELECTORS.join(",")) !== scope) continue;
-        return { anchor, insertAfter: !/send-button|composer-send/.test(sel) };
-      }
-    }
-    return null;
-  }
-  function findAnchorFallback(input) {
-    let node = input;
-    for (let i = 0; i < 8 && node; i++) {
-      node = node.parentElement;
-      if (!node) break;
-      const btns = [...node.querySelectorAll("button")].filter(isVisible);
-      if (btns.length) return { anchor: btns[btns.length - 1], insertAfter: false };
-    }
-    return null;
-  }
   function ensureButton() {
     if (disposed) return;
-    const existing = document.getElementById(BUTTON_ID);
+    const existing = findOwnButton();
     if (existing) {
-      if (existing.isConnected) return;
-      existing.remove();
+      // 只在自己所属的 composer 里校位:多窗格时跟着焦点换面板同样是"乱跑"。
+      const owner = existing.closest(COMPOSER_SELECTORS.join(","));
+      if (owner && isVisible(owner)) {
+        const host = findToolbarHost(owner);
+        if (host && !isPlaced(host, existing)) placeInHost(host, existing);
+        return;
+      }
+      existing.remove(); // 所属 composer 已不在:清掉,下面按当前 composer 重新注入
     }
     const input = findComposerInput();
     if (!input) return;
-    const scope = findComposerScope();
-    const found = findModeAnchor(scope) || findAnchorFallback(input);
-    if (!found) return;
+    const host = findToolbarHost(findComposerScope());
+    if (!host) return;
     ensureStyles();
     const btn = document.createElement("button");
     btn.id = BUTTON_ID;
     btn.type = "button";
     btn.dataset.open = panelOpen ? "1" : "0";
+    btn.setAttribute(SLOT_ATTR, String(SLOT));
     btn.title = "会话回退 / 分支(列出历史轮次,可回退或用当前模型继续)";
     btn.setAttribute("aria-label", btn.title);
     btn.setAttribute("aria-haspopup", "dialog");
@@ -650,25 +874,21 @@ ZCode 会话回退 / 分支(session rewind)注入脚本 —— zcode-suite 特�
       if (panelOpen) { panelCleanup?.(); return; }
       void openPanel();
     });
-    try {
-      if (found.insertAfter) found.anchor.after(btn);
-      else found.anchor.before(btn);
-    } catch {
-      found.anchor.parentNode?.appendChild(btn);
-    }
+    placeInHost(host, btn);
   }
 
   // ---- 生命周期 ----
   let pollTimer = 0, mutationTimer = 0;
   const observer = new MutationObserver(() => {
     clearTimeout(mutationTimer);
-    mutationTimer = setTimeout(ensureButton, 200);
+    mutationTimer = setTimeout(() => { ensureButton(); sweepModelMarkers(); }, 200);
   });
   function start() {
     if (disposed) return;
     ensureStyles();
     ensureButton();
-    pollTimer = setInterval(ensureButton, POLL_MS);
+    sweepModelMarkers();
+    pollTimer = setInterval(() => { ensureButton(); sweepModelMarkers(); }, POLL_MS);
     observer.observe(document.body, { childList: true, subtree: true });
   }
   globalThis.__zcodeSessionRewindRuntime = {
@@ -683,7 +903,10 @@ ZCode 会话回退 / 分支(session rewind)注入脚本 —— zcode-suite 特�
       clearTimeout(toastTimer);
       try { panelCleanup?.(); } catch {}
       for (const remove of listeners.splice(0)) remove();
-      for (const id of [BUTTON_ID, PANEL_ID, TOAST_ID, STYLE_ID]) document.getElementById(id)?.remove();
+      // 卸载时恢复被隐藏的标记,避免留下一块"看着像丢了内容"的界面。
+      for (const el of document.querySelectorAll(`[${MARKER_HIDDEN_ATTR}="1"]`)) el.removeAttribute(MARKER_HIDDEN_ATTR);
+      for (const id of [PANEL_ID, TOAST_ID, STYLE_ID]) document.getElementById(id)?.remove();
+      findOwnButton()?.remove();
     },
   };
   if (document.readyState === "loading") listen(document, "DOMContentLoaded", start);

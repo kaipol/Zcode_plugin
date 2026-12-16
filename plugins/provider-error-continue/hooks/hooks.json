@@ -1,0 +1,18 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "process",
+            "command": "node",
+            "args": ["${ZCODE_PLUGIN_ROOT}/scripts/continue-on-provider-error.mjs"],
+            "timeoutMs": 5000,
+            "statusMessage": "Checking for retryable provider errors",
+            "onError": "allow"
+          }
+        ]
+      }
+    ]
+  }
+}

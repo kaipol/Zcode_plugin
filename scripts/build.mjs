@@ -32,6 +32,7 @@ const RUNTIME = [
   "src/core/surgical-asar.mjs",
   "src/core/verify.mjs",
   "src/config.mjs",
+  "src/headers.mjs",
   "src/deploy-skill.mjs",
   "src/features/modelhub/main-handlers.js",
   "src/features/modelhub/preload-bridge.cjs",
@@ -46,6 +47,8 @@ const RUNTIME = [
   "src/features/zcodeplus/main-handlers.js",
   "src/features/zcodeplus/preload-bridge.cjs",
   "src/patch/apply.mjs",
+  "src/patch/builtin-model-rules.mjs",
+  "src/patch/session-rewind-runtime.mjs",
   "src/patch/discover-targets.mjs",
   "src/providers/index.mjs",
   "src/repair/ensure.mjs",
@@ -110,8 +113,8 @@ function main() {
     console.log(\`zcode-suite v\${BUILD.version}（单文件自解压安装器，构建于 \${BUILD.builtAt}）
 
 用法: node zcode-suite.mjs <命令> [选项]
-命令与选项同统一 CLI（install / restore / remove / status / doctor / ensure / sync / watch / unwatch），
-常用入口:  node zcode-suite.mjs install
+命令与选项同统一 CLI（install / restore / remove / status / doctor / ensure / sync / headers / model-rules / watch / unwatch），
+常用入口:  node zcode-suite.mjs install（每次更新模型智能配置，revision = 9999）
 运行时文件将解压到: \${APP_DIR}\`);
     return args.length ? 0 : 0;
   }
@@ -162,9 +165,15 @@ function main() {
     encoding: "utf8",
     env: { ...process.env, ZCODE_SUITE_APP_DIR: path.join(smokeApp, "app"), ZCODE_SUITE_STATE_DIR: path.join(smokeApp, "state") },
   });
+  const headerUiPath = path.join(smokeApp, "app", "src", "features", "modelhub", "ui", "zcode-model-hub.js");
+  const headerUiPresent = fs.existsSync(headerUiPath) && fs.readFileSync(headerUiPath, "utf8").includes("zcode-model-header-btn");
   fs.rmSync(smokeApp, { recursive: true, force: true });
   if (smoke.status !== 0) {
     console.error(`[x] dist 解压冒烟失败:\n${smoke.stdout}${smoke.stderr}`);
+    process.exit(1);
+  }
+  if (!headerUiPresent) {
+    console.error("[x] dist 请求头设置 UI 缺失：zcode-model-hub.js 未包含 header button");
     process.exit(1);
   }
 

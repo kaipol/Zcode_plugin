@@ -9,11 +9,13 @@
   window.__ZCODE_MODEL_HUB_V1_UI__ = true;
 
   var BTN_ID = "zcode-model-hub-btn";
+  var HEADER_BTN_ID = "zcode-model-header-btn";
   // Model-provider pages use「添加模型」(edit page) /「添加供应商」(list page);
   // other settings pages have their own bare「添加」buttons (e.g. the plugins
   // page) which must NOT get our button — so bare「添加」is deliberately not
   // matched, and a context guard rejects non-provider sections.
   var ADD_RE = /^(添加模型|添加供应商|新增模型|add model|add a model|add provider|new model)$/i;
+  var MODEL_ADD_RE = /^(添加模型|新增模型|add model|add a model|new model)$/i;
   var CTX_BAD_RE = /插件|技能|\bMCP\b|plugin|skill/i;
   var CTX_GOOD_RE = /模型供应商|供应商|模型列表|模型 ID|Base\s*URL|API\s*格式/i;
 
@@ -74,6 +76,17 @@
     return hits;
   }
 
+  function buttonLabel(b) {
+    return ((b.textContent || "").trim().replace(/\s+/g, " ") || (b.getAttribute("aria-label") || b.title || "").trim());
+  }
+
+  function removeHeaderButtonsFromTarget(target) {
+    var parent = target && target.parentElement;
+    if (!parent) return;
+    var stale = parent.querySelectorAll("#" + HEADER_BTN_ID);
+    for (var i = 0; i < stale.length; i++) stale[i].remove();
+  }
+
   function ensureButtonNextTo(target) {
     var parent = target.parentElement;
     if (!parent) return;
@@ -109,10 +122,46 @@
     } catch (e) {}
   }
 
+  function ensureHeaderButtonNextTo(target) {
+    var parent = target.parentElement;
+    if (!parent || parent.querySelector("#" + HEADER_BTN_ID)) return;
+    var btn = document.createElement("button");
+    btn.id = HEADER_BTN_ID;
+    btn.type = "button";
+    btn.textContent = "🧩 请求头";
+    btn.title = "zcode-model-hub：修改当前供应商的请求头并套用常见 Agent 预设";
+    btn.style.cssText =
+      "display:inline-flex;align-items:center;gap:6px;padding:6px 14px;border-radius:8px;" +
+      "font-size:13px;font-weight:500;cursor:pointer;border:1px solid rgba(251,191,36,.5);" +
+      "background:linear-gradient(135deg,rgba(251,191,36,.16),rgba(249,115,22,.12));" +
+      "color:inherit;transition:filter .15s";
+    btn.onmouseenter = function () { btn.style.filter = "brightness(1.12)"; };
+    btn.onmouseleave = function () { btn.style.filter = ""; };
+    btn.addEventListener("click", function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      onHeadersClick(btn);
+    });
+    try {
+      parent.style.display = "flex";
+      parent.style.flexWrap = "wrap";
+      parent.style.alignItems = "center";
+      parent.style.gap = parent.style.gap || "8px";
+      var pullButton = parent.querySelector("#" + BTN_ID);
+      if (pullButton && pullButton.parentElement === parent) parent.insertBefore(btn, pullButton.nextSibling);
+      else parent.insertBefore(btn, target.nextSibling);
+    } catch (e) {}
+  }
+
   function checkAndInject() {
     if (!api()) return;
     var hits = findAddModelButtons();
-    for (var i = 0; i < hits.length; i++) ensureButtonNextTo(hits[i]);
+    for (var i = 0; i < hits.length; i++) {
+      var label = buttonLabel(hits[i]);
+      ensureButtonNextTo(hits[i]);
+      if (MODEL_ADD_RE.test(label)) ensureHeaderButtonNextTo(hits[i]);
+      else removeHeaderButtonsFromTarget(hits[i]);
+    }
   }
 
   // ---- credentials from the visible form (with config fallback) ----
@@ -171,6 +220,25 @@
     var rules = cfg && cfg.config && cfg.config.providerConfigRules && cfg.config.providerConfigRules.providerRules;
     return Array.isArray(rules) ? rules : [];
   }
+  function hasLatestProviderRules(cfg) {
+    return Array.isArray(cfg && cfg.config && cfg.config.providerConfigRules && cfg.config.providerConfigRules.providerRules);
+  }
+  function legacyProvidersOf(cfg) {
+    var section = cfg && cfg.provider;
+    if (Array.isArray(section)) return section.map(function (p, i) { return p && typeof p === "object" ? { key: String(p.id || p.name || i), p: p } : null; }).filter(Boolean);
+    if (section && typeof section === "object") return Object.keys(section).map(function (key) { return section[key] && typeof section[key] === "object" ? { key: String(key), p: section[key] } : null; }).filter(Boolean);
+    return [];
+  }
+  function legacyBaseUrl(entry) {
+    var p = entry && entry.p || {};
+    var opts = p.options || {};
+    return String(opts.baseURL || opts.baseUrl || p.baseURL || p.baseUrl || "");
+  }
+  function legacyApiKey(entry) {
+    var p = entry && entry.p || {};
+    var opts = p.options || {};
+    return String(opts.apiKey || p.apiKey || "");
+  }
   function ruleBaseUrl(rule) {
     var c = (rule && rule.config) || {};
     var api = c.api || {};
@@ -188,39 +256,193 @@
     return String((rule && (rule.providerId || rule.id)) || "");
   }
 
-  function findProviderByBaseUrl(cfg, baseUrl) {
-    var want = normalizeUrlKey(baseUrl);
-    var rules = providerRulesOf(cfg);
-    for (var i = 0; i < rules.length; i++) {
-      var r = rules[i];
-      if (!r || typeof r !== "object") continue;
-      var bu = ruleBaseUrl(r);
-      if (bu && normalizeUrlKey(bu) === want) return { format: "rules", rule: r };
+
+  function ruleHeaders(rule) {
+    var c = (rule && rule.config) || {};
+    var apiCfg = c.api || {};
+    return apiCfg.headers && typeof apiCfg.headers === "object" && !Array.isArray(apiCfg.headers) ? apiCfg.headers : {};
+  }
+  function hitHeaders(hit) {
+    if (!hit) return {};
+    if (hit.format === "rules") return ruleHeaders(hit.rule);
+    var p = hit.p || {};
+    var opts = p.options || {};
+    return opts.headers && typeof opts.headers === "object" && !Array.isArray(opts.headers) ? opts.headers : {};
+  }
+  function setHitHeaders(hit, headers) {
+    if (hit.format === "rules") {
+      var c = hit.rule.config && typeof hit.rule.config === "object" ? hit.rule.config : (hit.rule.config = {});
+      var apiCfg = c.api && typeof c.api === "object" ? c.api : (c.api = {});
+      if (Object.keys(headers).length) apiCfg.headers = headers;
+      else delete apiCfg.headers;
+      return;
     }
-    // legacy config.json fallback
-    var sec = cfg.provider || {};
-    var entries = Array.isArray(sec)
-      ? sec.map(function (p, i) {
-          return { key: i, p: p };
-        })
-      : Object.keys(sec).map(function (k) {
-          return { key: k, p: sec[k] };
-        });
-    var hit = null;
-    for (var j = 0; j < entries.length; j++) {
-      var e = entries[j];
-      if (!e.p || typeof e.p !== "object") continue;
-      var lbu = (e.p.options && e.p.options.baseURL) || e.p.baseURL || "";
-      if (!lbu) continue;
-      if (normalizeUrlKey(lbu) === want) {
-        hit = e;
-        break;
+    var p = hit.p;
+    if (!p.options || typeof p.options !== "object") p.options = {};
+    if (Object.keys(headers).length) p.options.headers = headers;
+    else delete p.options.headers;
+  }
+  function fallbackHeaderPresets() {
+    return [
+      { name: "none", headers: {} },
+      { name: "codex", headers: { originator: "codex_cli_rs" } },
+      { name: "claude-code", headers: { "user-agent": "claude-code" } },
+      { name: "gemini-cli", headers: { "user-agent": "gemini-cli" } },
+      { name: "cursor", headers: { "user-agent": "cursor" } },
+      { name: "aider", headers: { "user-agent": "aider" } },
+      { name: "continue", headers: { "user-agent": "continue" } },
+    ];
+  }
+  function headerPresetData() {
+    if (!api() || typeof api().headerPresets !== "function") return Promise.resolve(fallbackHeaderPresets());
+    return Promise.resolve(api().headerPresets()).then(function (r) {
+      return r && r.ok && Array.isArray(r.data) ? r.data : fallbackHeaderPresets();
+    });
+  }
+  function inferHeaderPreset(headers, presets) {
+    var current = JSON.stringify(headers || {});
+    for (var i = 0; i < presets.length; i++) {
+      if (JSON.stringify(presets[i].headers || {}) === current) return presets[i].name;
+    }
+    return "none";
+  }
+  function openHeadersModal(cfg, hit, presets) {
+    var overlay = document.createElement("div");
+    overlay.id = "zcode-model-header-modal";
+    overlay.style.cssText = "position:fixed;inset:0;z-index:2147483647;background:rgba(0,0,0,.45);display:flex;align-items:center;justify-content:center";
+    var dark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+    var panel = document.createElement("div");
+    panel.style.cssText = "width:min(560px,92vw);max-height:82vh;display:flex;flex-direction:column;border-radius:14px;overflow:hidden;box-shadow:0 20px 60px rgba(0,0,0,.4);font-size:13px;background:" + (dark ? "#1e1f22" : "#fff") + ";color:" + (dark ? "#e6e6e6" : "#1a1a1a");
+    var body = document.createElement("div");
+    body.style.cssText = "padding:18px;overflow:auto";
+    var title = document.createElement("div");
+    title.textContent = "修改请求头";
+    title.style.cssText = "font-weight:600;font-size:15px;margin-bottom:8px";
+    var hint = document.createElement("div");
+    hint.textContent = "预设会写入当前供应商的 api.headers；自定义 JSON 会覆盖同名预设头。认证头由 ZCode 根据 API Key 管理。";
+    hint.style.cssText = "opacity:.72;line-height:1.6;margin-bottom:14px";
+    var presetLabel = document.createElement("label");
+    presetLabel.textContent = "常见 Agent 预设";
+    presetLabel.style.cssText = "display:block;font-weight:500;margin-bottom:6px";
+    var select = document.createElement("select");
+    select.style.cssText = "display:block;width:100%;padding:8px 10px;border-radius:8px;border:1px solid " + (dark ? "#444" : "#ddd") + ";background:transparent;color:inherit;font-size:13px";
+    for (var i = 0; i < presets.length; i++) {
+      var option = document.createElement("option");
+      option.value = presets[i].name;
+      option.textContent = presets[i].name === "none" ? "无预设" : presets[i].name;
+      select.appendChild(option);
+    }
+    var current = hitHeaders(hit);
+    select.value = inferHeaderPreset(current, presets);
+    var applyPreset = document.createElement("button");
+    applyPreset.type = "button";
+    applyPreset.textContent = "将预设填入 JSON";
+    applyPreset.style.cssText = "margin-top:8px;padding:6px 10px;border-radius:8px;border:1px solid " + (dark ? "#444" : "#ddd") + ";background:transparent;color:inherit;cursor:pointer";
+    var customLabel = document.createElement("label");
+    customLabel.textContent = "请求头 JSON（可编辑）";
+    customLabel.style.cssText = "display:block;font-weight:500;margin:18px 0 6px";
+    var custom = document.createElement("textarea");
+    custom.value = JSON.stringify(current, null, 2);
+    custom.placeholder = '{\n  "originator": "my-agent"\n}';
+    custom.style.cssText = "display:block;width:100%;height:190px;resize:vertical;padding:9px 10px;border-radius:8px;border:1px solid " + (dark ? "#444" : "#ddd") + ";background:transparent;color:inherit;font:12px/1.5 ui-monospace,monospace";
+    var status = document.createElement("div");
+    status.style.cssText = "min-height:20px;margin-top:8px;color:" + (dark ? "#ffb4b4" : "#a52626");
+    var footer = document.createElement("div");
+    footer.style.cssText = "display:flex;justify-content:flex-end;gap:8px;padding:12px 18px;border-top:1px solid " + (dark ? "#333" : "#eee");
+    function footerButton(text, primary) {
+      var b = document.createElement("button");
+      b.type = "button";
+      b.textContent = text;
+      b.style.cssText = "padding:7px 14px;border-radius:8px;cursor:pointer;border:1px solid " + (primary ? "transparent" : (dark ? "#444" : "#ddd")) + ";background:" + (primary ? "#2d6cdf" : "transparent") + ";color:" + (primary ? "#fff" : "inherit");
+      return b;
+    }
+    var cancel = footerButton("取消", false);
+    var save = footerButton("保存请求头", true);
+    applyPreset.addEventListener("click", function () {
+      var selected = presets.find(function (p) { return p.name === select.value; });
+      custom.value = JSON.stringify((selected && selected.headers) || {}, null, 2);
+      status.textContent = "";
+    });
+    cancel.addEventListener("click", function () { overlay.remove(); });
+    save.addEventListener("click", function () {
+      var parsed;
+      try {
+        parsed = custom.value.trim() ? JSON.parse(custom.value) : {};
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("请求头必须是 JSON 对象");
+      } catch (e) {
+        status.textContent = "JSON 无效：" + ((e && e.message) || e);
+        return;
       }
-    }
-    return hit ? { format: "legacy", key: hit.key, p: hit.p } : null;
+      if (!api() || typeof api().validateHeaders !== "function") {
+        status.textContent = "当前 preload 不支持请求头校验，请更新/重装插件后重启 ZCode";
+        return;
+      }
+      save.disabled = true;
+      status.textContent = "校验并保存中…";
+      Promise.resolve(api().validateHeaders(parsed)).then(function (r) {
+        if (!r || !r.ok) throw new Error((r && r.error) || "请求头校验失败");
+        setHitHeaders(hit, r.data || {});
+        return writeConfig(cfg);
+      }).then(function () {
+        overlay.remove();
+        toast("已保存请求头；完全重启 ZCode 后让供应商配置重新加载", true);
+      }).catch(function (e) {
+        save.disabled = false;
+        status.textContent = (e && e.message) || "保存失败";
+      });
+    });
+    overlay.addEventListener("click", function (ev) { if (ev.target === overlay) overlay.remove(); });
+    body.appendChild(title);
+    body.appendChild(hint);
+    body.appendChild(presetLabel);
+    body.appendChild(select);
+    body.appendChild(applyPreset);
+    body.appendChild(customLabel);
+    body.appendChild(custom);
+    body.appendChild(status);
+    footer.appendChild(cancel);
+    footer.appendChild(save);
+    panel.appendChild(body);
+    panel.appendChild(footer);
+    overlay.appendChild(panel);
+    document.body.appendChild(overlay);
   }
 
-  // ---- tool state (~/.zcode/model-hub/state.json): per-provider tombstones ----
+  function onHeadersClick(btn) {
+    if (!api()) {
+      toast("zcodeModelHub 桥不可用：preload 未注入或需重启 ZCode", false);
+      return;
+    }
+    var old = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "⏳ 请求头…";
+    var creds = scanFormCredentials();
+    Promise.all([readConfig(), readTemplates(), headerPresetData()]).then(function (rs) {
+      var cfg = rs[0];
+      var templates = rs[1];
+      if (!creds.baseUrl) {
+        var candidates = providerRulesOf(cfg).filter(function (r) { return r && typeof r === "object" && ruleBaseUrl(r); }).map(function (r) {
+          return { baseUrl: ruleBaseUrl(r), apiKey: ruleApiKey(r) };
+        });
+        var legacyCandidates = hasLatestProviderRules(cfg) ? [] : legacyProvidersOf(cfg).filter(function (entry) { return legacyBaseUrl(entry); }).map(function (entry) {
+          return { baseUrl: legacyBaseUrl(entry), apiKey: legacyApiKey(entry) };
+        });
+        candidates = candidates.concat(legacyCandidates);
+        if (candidates.length !== 1) throw new Error("页面上未识别到 Base URL，请先在供应商配置中选择/填写唯一供应商");
+        creds.baseUrl = candidates[0].baseUrl;
+        creds.apiKey = candidates[0].apiKey;
+      }
+      var hit = resolveProviderHit(cfg, creds.baseUrl, templates, creds.apiKey);
+      if (!hit) throw new Error("config 中找不到当前 Base URL 对应的供应商，请先保存供应商信息");
+      openHeadersModal(cfg, hit, rs[2]);
+    }).catch(function (e) {
+      toast((e && e.message) || "无法打开请求头设置", false);
+    }).then(function () {
+      btn.disabled = false;
+      btn.textContent = old;
+    });
+  }
+
   function readDeletedSet(providerKey) {
     return Promise.resolve(api().readState ? api().readState() : { ok: true, data: {} }).then(function (r) {
       var st = r && r.ok && r.data && typeof r.data === "object" ? r.data : {};
@@ -255,29 +477,54 @@
     });
   }
 
-  // URL -> provider rule. Direct api.baseUrl match first; then template
-  // fallback (template's baseUrl -> personal rule with that templateId).
-  function resolveProviderHit(cfg, baseUrl, templates) {
-    var hit = findProviderByBaseUrl(cfg, baseUrl);
-    if (hit) return hit;
+  // URL -> provider rule. Among rules sharing the same api.baseUrl, prefer the
+  // one whose access.apiKey equals the form's key, so two providers that differ
+  // only by key don't both write into the first one. Direct api.baseUrl match
+  // first; then template fallback (template's baseUrl -> personal rule with
+  // that templateId).
+  function resolveProviderHit(cfg, baseUrl, templates, apiKey) {
     var want = normalizeUrlKey(baseUrl);
+    var rules = providerRulesOf(cfg);
+    var urlHits = [];
+    for (var i = 0; i < rules.length; i++) {
+      var r = rules[i];
+      if (!r || typeof r !== "object") continue;
+      var bu = ruleBaseUrl(r);
+      if (bu && normalizeUrlKey(bu) === want) urlHits.push(r);
+    }
+    if (urlHits.length > 1) {
+      urlHits = urlHits.filter(function (rule) {
+        return apiKey && String(ruleApiKey(rule) || "") === String(apiKey);
+      });
+      if (urlHits.length !== 1) throw new Error("多个供应商使用相同 Base URL，无法唯一匹配当前 API Key；请先保存供应商信息");
+    }
+    if (urlHits.length) return { format: "rules", rule: urlHits[0] };
+    var legacyHits = hasLatestProviderRules(cfg) ? [] : legacyProvidersOf(cfg).filter(function (entry) {
+      var url = legacyBaseUrl(entry);
+      return url && normalizeUrlKey(url) === want;
+    });
+    if (legacyHits.length > 1) {
+      legacyHits = legacyHits.filter(function (entry) { return apiKey && legacyApiKey(entry) === String(apiKey); });
+      if (legacyHits.length !== 1) throw new Error("多个供应商使用相同 Base URL，无法唯一匹配当前 API Key；请先保存供应商信息");
+    }
+    if (legacyHits.length) return { format: "legacy", key: legacyHits[0].key, p: legacyHits[0].p };
     var tpl = null;
-    for (var i = 0; i < (templates || []).length; i++) {
-      var t = templates[i];
+    for (var m = 0; m < (templates || []).length; m++) {
+      var t = templates[m];
       if (t && t.baseUrl && normalizeUrlKey(t.baseUrl) === want) {
         tpl = t;
         break;
       }
     }
     if (!tpl) return null;
-    var rules = providerRulesOf(cfg);
-    for (var j = 0; j < rules.length; j++) {
-      var r = rules[j];
-      if (r && typeof r === "object" && String(r.templateId || "") === tpl.templateId) {
-        return { format: "rules", rule: r, template: tpl };
-      }
+    var templateHits = rules.filter(function (rule) {
+      return rule && typeof rule === "object" && String(rule.templateId || "") === tpl.templateId;
+    });
+    if (templateHits.length > 1) {
+      templateHits = templateHits.filter(function (rule) { return apiKey && String(ruleApiKey(rule) || "") === String(apiKey); });
+      if (templateHits.length !== 1) throw new Error("多个供应商使用相同模板，无法唯一匹配当前 API Key；请先保存供应商信息");
     }
-    return null;
+    return templateHits.length ? { format: "rules", rule: templateHits[0], template: tpl } : null;
   }
 
   // ---- existing models from DOM + config (for the "already added" badge) ----
@@ -542,7 +789,7 @@
         var id = ids[idx++];
         state[id].probing = true;
         buildRows();
-        Promise.resolve(api().probeVision(creds.baseUrl, creds.apiKey, id, {})).then(function (r) {
+        Promise.resolve(api().probeVision(creds.baseUrl, creds.apiKey, id, { headers: creds.headers || {} })).then(function (r) {
           state[id].probing = false;
           if (r && r.ok) {
             state[id].vision = !!r.vision;
@@ -599,7 +846,7 @@
       confirm.textContent = "⏳ 正在保存…";
       readConfig()
         .then(function (cfg) {
-          var hit = resolveProviderHit(cfg, creds.baseUrl, templates);
+          var hit = resolveProviderHit(cfg, creds.baseUrl, templates, creds.apiKey);
           if (!hit) throw new Error("config 中找不到 baseURL 匹配的供应商，请先保存该供应商");
           var providerKey = hit.format === "rules" ? ruleProviderId(hit.rule) : String(hit.key);
           var fetched = models.map(function (m) {
@@ -831,6 +1078,9 @@
   }
 
   function ensureReasoningMapOf(mcr, providerId, modelId) {
+    // GPT endpoints reject the thinking-wrapper body the generic map produces
+    // — GPT models stay on the builtin recommendation, no plugin map
+    if (/gpt/i.test(String(modelId))) return;
     var rule = findSmartRuleOf(mcr, providerId, modelId);
     if (!rule) {
       mcr.providerModelRules.push({
@@ -912,16 +1162,14 @@
     ready
       .then(function (c) {
         if (!c.baseUrl) throw new Error("缺少 Base URL");
-        return Promise.resolve(api().fetchModels(c.baseUrl, c.apiKey, { dialect: "auto" })).then(function (r) {
-          if (!r || !r.ok) throw new Error((r && r.error) || "拉取失败，请检查 Base URL 和 API Key");
-          creds = c;
-          // per-provider saved/hidden sets from the matched provider rule
-          // (with template fallback); fall back to a DOM scan only when the
-          // rule cannot be matched
-          return Promise.all([readConfig(), readTemplates()]).then(function (rs) {
-            var cfg = rs[0];
-            var templates = rs[1];
-            var hit = resolveProviderHit(cfg, creds.baseUrl, templates);
+        return Promise.all([readConfig(), readTemplates()]).then(function (rs) {
+          var cfg = rs[0];
+          var templates = rs[1];
+          var hit = resolveProviderHit(cfg, c.baseUrl, templates, c.apiKey);
+          c.headers = hitHeaders(hit);
+          return Promise.resolve(api().fetchModels(c.baseUrl, c.apiKey, { dialect: "auto", headers: c.headers })).then(function (r) {
+            if (!r || !r.ok) throw new Error((r && r.error) || "拉取失败，请检查 Base URL 和 API Key");
+            creds = c;
             var sets = hit && hit.format === "rules" ? savedHiddenSets(cfg, hit) : null;
             if (!sets) {
               var domIds = existingModelIdsFromDom();

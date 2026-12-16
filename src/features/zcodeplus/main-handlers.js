@@ -17,6 +17,55 @@
     const ZCODE_PLUS_VERSION = "1.3.2-asar.1";
     const REQUEST_TIMEOUT_MS = 90000;
     const ZCODE_HOME = process.env.ZCODE_HOME || path.join(os.homedir(), ".zcode");
+    const HEADER_PRESETS = {
+      none: {},
+      codex: { originator: "codex_cli_rs" },
+      "claude-code": { "user-agent": "claude-code" },
+      "gemini-cli": { "user-agent": "gemini-cli" },
+      cursor: { "user-agent": "cursor" },
+      aider: { "user-agent": "aider" },
+      continue: { "user-agent": "continue" },
+    };
+    const HEADER_ALIASES = {
+      "": "none", default: "none", "codex-cli": "codex", "openai-codex": "codex",
+      claude: "claude-code", "claude_code": "claude-code", gemini: "gemini-cli", "gemini_cli": "gemini-cli",
+    };
+    const HEADER_TOKEN_RE = /^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/;
+    const FORBIDDEN_HEADERS = new Set(["host", "content-length", "connection", "transfer-encoding", "upgrade", "keep-alive", "proxy-authorization", "proxy-authenticate", "te", "trailer"]);
+    const PROTECTED_HEADERS = new Set(["authorization", "x-api-key", "x-goog-api-key"]);
+    const PROTOCOL_HEADERS = new Set(["content-type"]);
+    function normalizeHeaderPreset(value) {
+      const raw = String(value == null ? "none" : value).trim().toLowerCase();
+      const name = HEADER_ALIASES[raw] || raw;
+      if (!Object.prototype.hasOwnProperty.call(HEADER_PRESETS, name)) throw new Error("unknown request-header preset: " + value);
+      return name;
+    }
+    function normalizeHeaders(input, allowProtected = false, allowProtocol = false) {
+      if (input == null) return {};
+      if (!input || typeof input !== "object" || Array.isArray(input)) throw new TypeError("request headers must be a plain object");
+      const out = {};
+      for (const [rawName, rawValue] of Object.entries(input)) {
+        const name = String(rawName).trim().toLowerCase();
+        if (!name || name.length > 256 || !HEADER_TOKEN_RE.test(name)) throw new Error("invalid request-header name: " + rawName);
+        if (FORBIDDEN_HEADERS.has(name)) throw new Error("request-header is not allowed: " + rawName);
+        if (!allowProtected && PROTECTED_HEADERS.has(name)) throw new Error("request-header is managed by the provider: " + rawName);
+        if (!allowProtocol && PROTOCOL_HEADERS.has(name)) throw new Error("request-header is managed by the protocol: " + rawName);
+        if (typeof rawValue !== "string" && typeof rawValue !== "number" && typeof rawValue !== "boolean") throw new Error("request-header value must be scalar: " + rawName);
+        const value = String(rawValue);
+        if (/[\x00-\x1f\x7f]/.test(value)) throw new Error("request-header contains a control character: " + rawName);
+        if (value.length > 8192) throw new Error("request-header value is too long: " + rawName);
+        out[name] = value;
+      }
+      return out;
+    }
+    function resolveHeaders({ defaults, preset = "none", custom, auth } = {}) {
+      const out = Object.assign({}, normalizeHeaders(defaults, false, true), normalizeHeaders(HEADER_PRESETS[normalizeHeaderPreset(preset)]), normalizeHeaders(custom));
+      if (auth) Object.assign(out, normalizeHeaders(auth, true, true));
+      return out;
+    }
+    function safeCustomHeaders(input) {
+      try { return normalizeHeaders(input); } catch { return {}; }
+    }
 
     // ---- 增强模板（与 WorkBuddy 移植版保持一致）----
     const WORKBUDDY_SYSTEM_TEMPLATE = `You are a Prompt Engineering Expert specializing in improving user prompts for a development code assistant. When given a prompt, analyze and enhance it to create a more effective version while maintaining its core purpose. The requests are being made to an AI assistant that specializes in writing code.
@@ -163,7 +212,7 @@ Use real newline characters, not literal backslash-n sequences. For multiple dis
             baseUrl: String(api.baseUrl || api.baseURL || ""),
             apiKey: String(access.apiKey || ""),
             protocol: apiType.includes("anthropic") ? "anthropic" : apiType.includes("responses") ? "responses" : "chat",
-            headers: api.headers && typeof api.headers === "object" ? api.headers : {},
+            headers: safeCustomHeaders(api.headers),
             modelIds: Array.isArray(c.modelOrder) ? c.modelOrder.map(String) : [],
           };
         });
@@ -180,7 +229,7 @@ Use real newline characters, not literal backslash-n sequences. For multiple dis
           baseUrl: String(opts.baseURL || ""),
           apiKey: String(opts.apiKey || ""),
           protocol: prov.kind === "anthropic" ? "anthropic" : "chat",
-          headers: opts.headers && typeof opts.headers === "object" ? opts.headers : {},
+          headers: safeCustomHeaders(opts.headers),
           modelIds: prov.models && typeof prov.models === "object" ? Object.keys(prov.models).map(String) : [],
         });
       };
@@ -286,8 +335,10 @@ Use real newline characters, not literal backslash-n sequences. For multiple dis
         const apiKey = String(manual.apiKey || "").trim();
         const model = String(manual.model || "").trim();
         const protocol = ["responses", "chat", "anthropic"].includes(manual.protocol) ? manual.protocol : "chat";
+        const headerPreset = normalizeHeaderPreset(manual.headerPreset);
+        const headers = normalizeHeaders(manual.headers);
         if (!apiKey || !baseUrl || (requireModel && !model)) throw new Error("请填写 Base URL、API Key 和模型");
-        return { mode: "manual", baseUrl, apiKey, model, protocol, omitStore: manual.omitStore === true, headers: {} };
+        return { mode: "manual", baseUrl, apiKey, model, protocol, omitStore: manual.omitStore === true, headerPreset, headers };
       }
       return resolveAutoConfig(manual?.modelLabel || "", workspacePaths);
     }
@@ -305,7 +356,7 @@ Use real newline characters, not literal backslash-n sequences. For multiple dis
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
       try {
-        return await fetch(url, { ...options, signal: controller.signal });
+        return await fetch(url, { ...options, signal: controller.signal, redirect: "error" });
       } finally { clearTimeout(timer); }
     }
     function extractError(data) {
@@ -365,19 +416,24 @@ Use real newline characters, not literal backslash-n sequences. For multiple dis
       const { system, user } = renderPrompt(draft, enhanceMode === "custom" ? "custom" : enhanceMode === "creative" ? "creative" : "workbuddy", customTemplate);
       let url, headers, body;
       const extraHeaders = cfg.headers && typeof cfg.headers === "object" ? cfg.headers : {};
+      const headerPreset = cfg.headerPreset || "none";
       if (cfg.protocol === "anthropic") {
         url = joinEndpoint(cfg.baseUrl, "/messages");
-        headers = {
-          "content-type": "application/json",
-          "x-api-key": cfg.apiKey,
-          "authorization": `Bearer ${cfg.apiKey}`,
-          "anthropic-version": "2023-06-01",
-          ...extraHeaders,
-        };
+        headers = resolveHeaders({
+          defaults: { "content-type": "application/json" },
+          preset: headerPreset,
+          custom: extraHeaders,
+          auth: { "x-api-key": cfg.apiKey, authorization: `Bearer ${cfg.apiKey}`, "anthropic-version": "2023-06-01" },
+        });
         body = { model: cfg.model, max_tokens: 16384, system, messages: [{ role: "user", content: user }], ...thinkingParams(thinking, cfg.protocol, cfg.model) };
       } else if (cfg.protocol === "responses") {
         url = joinEndpoint(cfg.baseUrl, "/responses");
-        headers = { "content-type": "application/json", authorization: `Bearer ${cfg.apiKey}`, ...extraHeaders };
+        headers = resolveHeaders({
+          defaults: { "content-type": "application/json" },
+          preset: headerPreset,
+          custom: extraHeaders,
+          auth: { authorization: `Bearer ${cfg.apiKey}` },
+        });
         body = {
           model: cfg.model, instructions: system, input: user,
           ...((cfg.omitStore || /^(?:[^/]+\/)?glm-5\.2(?:$|[-:])/i.test(cfg.model)) ? {} : { store: false }),
@@ -385,7 +441,12 @@ Use real newline characters, not literal backslash-n sequences. For multiple dis
         };
       } else {
         url = joinEndpoint(cfg.baseUrl, "/chat/completions");
-        headers = { "content-type": "application/json", authorization: `Bearer ${cfg.apiKey}`, ...extraHeaders };
+        headers = resolveHeaders({
+          defaults: { "content-type": "application/json" },
+          preset: headerPreset,
+          custom: extraHeaders,
+          auth: { authorization: `Bearer ${cfg.apiKey}` },
+        });
         body = {
           model: cfg.model,
           messages: [{ role: "system", content: system }, { role: "user", content: user }],
@@ -444,9 +505,13 @@ Use real newline characters, not literal backslash-n sequences. For multiple dis
       const isAnthropic = cfg.protocol === "anthropic";
       const url = joinEndpoint(cfg.baseUrl, "/models");
       const extraHeaders = cfg.headers && typeof cfg.headers === "object" ? cfg.headers : {};
-      const headers = isAnthropic
-        ? { "x-api-key": cfg.apiKey, "authorization": `Bearer ${cfg.apiKey}`, "anthropic-version": "2023-06-01", ...extraHeaders }
-        : { authorization: `Bearer ${cfg.apiKey}`, ...extraHeaders };
+      const headers = resolveHeaders({
+        preset: cfg.headerPreset || "none",
+        custom: extraHeaders,
+        auth: isAnthropic
+          ? { "x-api-key": cfg.apiKey, authorization: `Bearer ${cfg.apiKey}`, "anthropic-version": "2023-06-01" }
+          : { authorization: `Bearer ${cfg.apiKey}` },
+      });
       const res = await fetchWithTimeout(url, { headers }, 15000);
       const text = await res.text();
       let data;
