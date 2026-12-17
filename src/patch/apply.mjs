@@ -275,7 +275,7 @@ export async function install({
   const res = repackAndRecord({ disc, targets, wanted, now: new Date().toISOString() });
   return {
     ...res,
-    note: "重启 ZCode（完全退出后启动）即可生效：设置页出现「⚡️ 拉取模型」，输入框旁出现 ✨ 提示词增强。" + builtinRulesSuffix(disc),
+    note: "重启 ZCode（完全退出后启动）即可生效：模型编辑页「添加模型」旁出现「⚡️ 拉取模型」与「🧩 请求头」，输入框旁出现 ✨ 提示词增强。" + builtinRulesSuffix(disc),
   };
 }
 

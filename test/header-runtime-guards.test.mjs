@@ -107,6 +107,14 @@ test("ModelHub refuses to save custom headers without preload validation", () =>
   assert.match(ui, /typeof api\(\)\.validateHeaders !== "function"/);
   assert.doesNotMatch(ui, /Promise\.resolve\(\{ ok: true, data: parsed \}\)/);
   assert.match(ui, /var MODEL_ADD_RE = \/\^\(添加模型\|新增模型\|add model\|add a model\|new model\)\$\/i/);
-  assert.match(ui, /if \(MODEL_ADD_RE\.test\(label\)\) ensureHeaderButtonNextTo\(hits\[i\]\);/);
-  assert.match(ui, /else removeHeaderButtonsFromTarget\(hits\[i\]\);/);
+});
+
+test("ModelHub injects pull and header buttons only next to add-model, never add-provider", () => {
+  const ui = read("src/features/modelhub/ui/zcode-model-hub.js");
+  const check = ui.match(/function checkAndInject\(\) \{[\s\S]*?\n  \}/);
+  assert.ok(check, "checkAndInject should exist");
+  const body = check[0];
+  assert.match(body, /if \(MODEL_ADD_RE\.test\(label\)\) \{[\s\S]*ensureButtonNextTo\(hits\[i\]\);[\s\S]*ensureHeaderButtonNextTo\(hits\[i\]\);[\s\S]*\}/);
+  assert.match(body, /else \{[\s\S]*removeHeaderButtonsFromTarget\(hits\[i\]\);[\s\S]*removePullButtonFromTarget\(hits\[i\]\);[\s\S]*\}/);
+  assert.equal((body.match(/ensureButtonNextTo\(hits\[i\]\);/g) || []).length, 1, "pull button injection belongs only in the add-model branch");
 });

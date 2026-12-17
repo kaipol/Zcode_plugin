@@ -87,6 +87,13 @@
     for (var i = 0; i < stale.length; i++) stale[i].remove();
   }
 
+  function removePullButtonFromTarget(target) {
+    var parent = target && target.parentElement;
+    if (!parent) return;
+    var stale = parent.querySelectorAll("#" + BTN_ID);
+    for (var i = 0; i < stale.length; i++) stale[i].remove();
+  }
+
   function ensureButtonNextTo(target) {
     var parent = target.parentElement;
     if (!parent) return;
@@ -158,9 +165,13 @@
     var hits = findAddModelButtons();
     for (var i = 0; i < hits.length; i++) {
       var label = buttonLabel(hits[i]);
-      ensureButtonNextTo(hits[i]);
-      if (MODEL_ADD_RE.test(label)) ensureHeaderButtonNextTo(hits[i]);
-      else removeHeaderButtonsFromTarget(hits[i]);
+      if (MODEL_ADD_RE.test(label)) {
+        ensureButtonNextTo(hits[i]);
+        ensureHeaderButtonNextTo(hits[i]);
+      } else {
+        removeHeaderButtonsFromTarget(hits[i]);
+        removePullButtonFromTarget(hits[i]);
+      }
     }
   }
 
