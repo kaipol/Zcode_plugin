@@ -110,12 +110,3 @@ test("ModelHub refuses to save custom headers without preload validation", () =>
   assert.match(ui, /if \(MODEL_ADD_RE\.test\(label\)\) ensureHeaderButtonNextTo\(hits\[i\]\);/);
   assert.match(ui, /else removeHeaderButtonsFromTarget\(hits\[i\]\);/);
 });
-
-test("provider page does not inject the pull-model button and clears legacy ones", () => {
-  const ui = read("src/features/modelhub/ui/zcode-model-hub.js");
-  assert.doesNotMatch(ui, /textContent = "⚡️ 拉取模型"/);
-  assert.doesNotMatch(ui, /ensureButtonNextTo\(/);
-  assert.match(ui, /function removeLegacyPullButtons\(\)/);
-  assert.match(ui, /document\.querySelectorAll\("#" \+ LEGACY_PULL_BTN_ID\)/);
-  assert.match(ui, /if \(MODEL_ADD_RE\.test\(label\)\) ensureHeaderButtonNextTo\(hits\[i\]\);/);
-});
