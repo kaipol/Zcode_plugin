@@ -8,8 +8,8 @@
   if (window.__ZCODE_MODEL_HUB_V1_UI__) return;
   window.__ZCODE_MODEL_HUB_V1_UI__ = true;
 
-  var BTN_ID = "zcode-model-hub-btn";
   var HEADER_BTN_ID = "zcode-model-header-btn";
+  var LEGACY_PULL_BTN_ID = "zcode-model-hub-btn";
   // Model-provider pages use「添加模型」(edit page) /「添加供应商」(list page);
   // other settings pages have their own bare「添加」buttons (e.g. the plugins
   // page) which must NOT get our button — so bare「添加」is deliberately not
@@ -61,7 +61,6 @@
     var buttons = document.querySelectorAll("button");
     for (var i = 0; i < buttons.length; i++) {
       var b = buttons[i];
-      if (b.id === BTN_ID) continue;
       if (b.getAttribute("data-model-hub-near")) continue;
       var text = (b.textContent || "").trim().replace(/\s+/g, " ");
       var label = (b.getAttribute("aria-label") || b.title || "").trim();
@@ -80,46 +79,16 @@
     return ((b.textContent || "").trim().replace(/\s+/g, " ") || (b.getAttribute("aria-label") || b.title || "").trim());
   }
 
+  function removeLegacyPullButtons() {
+    var stale = document.querySelectorAll("#" + LEGACY_PULL_BTN_ID);
+    for (var i = 0; i < stale.length; i++) stale[i].remove();
+  }
+
   function removeHeaderButtonsFromTarget(target) {
     var parent = target && target.parentElement;
     if (!parent) return;
     var stale = parent.querySelectorAll("#" + HEADER_BTN_ID);
     for (var i = 0; i < stale.length; i++) stale[i].remove();
-  }
-
-  function ensureButtonNextTo(target) {
-    var parent = target.parentElement;
-    if (!parent) return;
-    if (parent.querySelector("#" + BTN_ID)) return;
-    parent.setAttribute("data-model-hub-near", "1");
-    var btn = document.createElement("button");
-    btn.id = BTN_ID;
-    btn.type = "button";
-    btn.textContent = "⚡️ 拉取模型";
-    btn.title = "zcode-model-hub：根据当前 Base URL 和 API Key 自动拉取可用模型列表";
-    btn.style.cssText =
-      "display:inline-flex;align-items:center;gap:6px;padding:6px 14px;border-radius:8px;" +
-      "font-size:13px;font-weight:500;cursor:pointer;border:1px solid rgba(96,165,250,.45);" +
-      "background:linear-gradient(135deg,rgba(96,165,250,.16),rgba(139,92,246,.14));" +
-      "color:inherit;transition:filter .15s";
-    btn.onmouseenter = function () {
-      btn.style.filter = "brightness(1.12)";
-    };
-    btn.onmouseleave = function () {
-      btn.style.filter = "";
-    };
-    btn.addEventListener("click", function (ev) {
-      ev.preventDefault();
-      ev.stopPropagation();
-      onPullClick(btn);
-    });
-    try {
-      parent.style.display = "flex";
-      parent.style.flexWrap = "wrap";
-      parent.style.alignItems = "center";
-      parent.style.gap = parent.style.gap || "8px";
-      parent.insertBefore(btn, target);
-    } catch (e) {}
   }
 
   function ensureHeaderButtonNextTo(target) {
@@ -147,18 +116,16 @@
       parent.style.flexWrap = "wrap";
       parent.style.alignItems = "center";
       parent.style.gap = parent.style.gap || "8px";
-      var pullButton = parent.querySelector("#" + BTN_ID);
-      if (pullButton && pullButton.parentElement === parent) parent.insertBefore(btn, pullButton.nextSibling);
-      else parent.insertBefore(btn, target.nextSibling);
+      parent.insertBefore(btn, target.nextSibling);
     } catch (e) {}
   }
 
   function checkAndInject() {
+    removeLegacyPullButtons();
     if (!api()) return;
     var hits = findAddModelButtons();
     for (var i = 0; i < hits.length; i++) {
       var label = buttonLabel(hits[i]);
-      ensureButtonNextTo(hits[i]);
       if (MODEL_ADD_RE.test(label)) ensureHeaderButtonNextTo(hits[i]);
       else removeHeaderButtonsFromTarget(hits[i]);
     }
