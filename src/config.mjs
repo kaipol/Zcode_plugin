@@ -382,9 +382,15 @@ export const REASONING_LEVEL_MAP = `reasoningLevel == "disabled"
       "reasoning_effort": reasoningLevel
     }`;
 
-export function backfillReasoningMaps(cfg) {
+export function backfillReasoningMaps(cfg, fetchedModels = []) {
   const mcr = modelConfigRules(cfg);
   if (!mcr) return { changed: 0, skipped: 0 };
+  const upstreamByModel = new Map();
+  for (const fetched of fetchedModels || []) {
+    const id = String(fetched?.id ?? "");
+    const levels = upstreamReasoningLevels(fetched);
+    if (id && levels.length) upstreamByModel.set(id, levels);
+  }
   let changed = 0;
   let skipped = 0;
   for (const p of providerRules(cfg) || []) {
@@ -398,36 +404,78 @@ export function backfillReasoningMaps(cfg) {
       if (findManualRule(mcr, providerId, modelId)) { skipped++; continue; }
       const rule = findSmartRule(mcr, providerId, modelId);
       if (rule?.config?.enabled === false) { skipped++; continue; }
-      if (rule?.config?.optionSpecs?.reasoningLevel?.map === REASONING_LEVEL_MAP) { skipped++; continue; }
-      // GPT models stay on the builtin recommendation — no plugin map
-      if (isGptModel(modelId)) { skipped++; continue; }
-      ensureReasoningMap(mcr, providerId, modelId);
+      const upstreamLevels = upstreamByModel.get(modelId) || [];
+      if (isGptModel(modelId)) {
+        if (upstreamLevels.length) ensureReasoningMap(mcr, providerId, modelId, upstreamLevels);
+        skipped++;
+        continue;
+      }
+      if (rule?.config?.optionSpecs?.reasoningLevel?.map === REASONING_LEVEL_MAP && !upstreamLevels.length) { skipped++; continue; }
+      ensureReasoningMap(mcr, providerId, modelId, upstreamLevels);
       changed++;
     }
   }
   return { changed, skipped };
 }
 
-function ensureReasoningMap(mcr, providerId, modelId) {
-  // GPT endpoints reject the thinking-wrapper body this map produces — never
-  // write it there (the app's builtin recommendation resolves effort levels)
-  if (isGptModel(modelId)) return;
+function upstreamReasoningLevels(f) {
+  const levels = f && Array.isArray(f.reasoningLevels) ? f.reasoningLevels : [];
+  const normalized = [...new Set(levels.map(v => String(v || "").trim().toLowerCase()).filter(Boolean))];
+  const order = ["none", "minimal", "disabled", "enabled", "low", "medium", "high", "xhigh", "max"];
+  return normalized.sort((a, b) => {
+    const ai = order.indexOf(a);
+    const bi = order.indexOf(b);
+    if (ai >= 0 && bi >= 0) return ai - bi;
+    if (ai >= 0) return -1;
+    if (bi >= 0) return 1;
+    return a.localeCompare(b);
+  });
+}
+
+function ensureReasoningLevels(rule, levels) {
+  if (!levels.length) return false;
+  const cfg = rule.config && typeof rule.config === "object" ? rule.config : (rule.config = {});
+  const specs = cfg.optionSpecs && typeof cfg.optionSpecs === "object" ? cfg.optionSpecs : (cfg.optionSpecs = {});
+  const rl = specs.reasoningLevel && typeof specs.reasoningLevel === "object" ? specs.reasoningLevel : (specs.reasoningLevel = {});
+  const before = JSON.stringify(rl.values || []);
+  rl.values = levels.slice();
+  return JSON.stringify(rl.values) !== before;
+}
+
+function ensureReasoningMap(mcr, providerId, modelId, upstreamLevels = []) {
+  const levels = upstreamReasoningLevels({ reasoningLevels: upstreamLevels });
   const rule = findSmartRule(mcr, providerId, modelId);
+  if (isGptModel(modelId)) {
+    if (!levels.length) return;
+    if (!rule) {
+      mcr.providerModelRules.push({
+        providerId: String(providerId),
+        modelId: String(modelId),
+        config: { enabled: true, optionSpecs: { reasoningLevel: { values: levels } } },
+      });
+    } else {
+      ensureReasoningLevels(rule, levels);
+    }
+    return;
+  }
   if (!rule) {
+    const rl = { ...(levels.length ? { values: levels } : {}), map: REASONING_LEVEL_MAP };
     mcr.providerModelRules.push({
       providerId: String(providerId),
       modelId: String(modelId),
-      config: { enabled: true, optionSpecs: { reasoningLevel: { map: REASONING_LEVEL_MAP } } },
+      config: { enabled: true, optionSpecs: { reasoningLevel: rl } },
     });
     return;
   }
+  ensureReasoningLevels(rule, levels);
   const cfg = rule.config && typeof rule.config === "object" ? rule.config : {};
   const specs = cfg.optionSpecs && typeof cfg.optionSpecs === "object" ? cfg.optionSpecs : {};
   const rl = specs.reasoningLevel && typeof specs.reasoningLevel === "object" ? specs.reasoningLevel : {};
   // fill only when absent — a map written by ZCode, another tool or the user
   // must never be silently replaced by resaving the pull modal
   if (typeof rl.map === "string" && rl.map.trim()) return;
-  rule.config = { ...cfg, optionSpecs: { ...specs, reasoningLevel: { ...rl, map: REASONING_LEVEL_MAP } } };
+  const nextRl = { ...rl, map: REASONING_LEVEL_MAP };
+  rule.config = { ...cfg, optionSpecs: { ...specs, reasoningLevel: nextRl } };
 }
 
 // A provider-model rule with enabled === false is how a model gets hidden. It
@@ -523,7 +571,7 @@ function mergeNewModels(cfg, entry, fetched, selected) {
     // re-adding must also clear a hide rule (e.g. a template built-in that was
     // deleted earlier), otherwise the model stays disabled
     if (findSmartRule(mcr, providerId, id)?.config?.enabled === false) enableModel(mcr, providerId, id);
-    ensureReasoningMap(mcr, providerId, id);
+    ensureReasoningMap(mcr, providerId, id, upstreamReasoningLevels(f));
   }
 
   if (selected !== undefined) {
@@ -579,6 +627,9 @@ function mergeLegacyModels(cfg, entry, fetched, selected) {
     if (want.has(id)) {
       deleted.delete(id);
       if (!p.models[id]) p.models[id] = defaultModelEntry(id, f.visionGuess);
+      if (f.reasoningLevels && Array.isArray(f.reasoningLevels) && f.reasoningLevels.length) {
+        p.models[id].reasoningLevels = [...new Set(f.reasoningLevels.map(String).filter(Boolean))];
+      }
     } else if (existing.has(id)) {
       delete p.models[id];
       deleted.add(id);
@@ -621,5 +672,6 @@ export async function syncProvider(cfg, provider, { dialect, selected, timeoutMs
   const res = await fetchModels(provider.baseURL, provider.apiKey, { dialect, headers: provider.headers, headerPreset, timeoutMs });
   if (!res.ok) return res;
   const merge = mergeFetchedModels(cfg, provider.key, res.models, { selected });
+  backfillReasoningMaps(cfg, res.models);
   return { ok: true, dialect: res.dialect, total: res.models.length, added: merge.added, models: res.models };
 }

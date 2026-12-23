@@ -296,12 +296,15 @@
   function fallbackHeaderPresets() {
     return [
       { name: "none", headers: {} },
-      { name: "codex", headers: { originator: "codex_cli_rs" } },
-      { name: "claude-code", headers: { "user-agent": "claude-code" } },
-      { name: "gemini-cli", headers: { "user-agent": "gemini-cli" } },
-      { name: "cursor", headers: { "user-agent": "cursor" } },
-      { name: "aider", headers: { "user-agent": "aider" } },
-      { name: "continue", headers: { "user-agent": "continue" } },
+      { name: "codex", headers: { originator: "codex_cli_rs", "user-agent": "codex_cli_rs/0.179.0 (Windows 10.0.26300; x64) unknown", "x-codex-exclude": "tools,usage.attribution", "x-codex-exclude-stream-fields": "delta.sequence_number,reasoning.added.encrypted_content" } },
+      { name: "claude-code", headers: { "user-agent": "claude-cli/2.1.353 (external, cli)", "x-app": "cli", "anthropic-beta": "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,prompt-caching-scope-2026-01-05", "anthropic-version": "2023-06-01" } },
+      { name: "gemini-cli", headers: { "user-agent": "GeminiCLI/0.74.1/gemini-2.5-pro (win32; x64; terminal)", "x-gemini-api-privileged-user-id": "zcode-suite" } },
+      { name: "opencode", headers: { "user-agent": "opencode/unknown/2.6.6/opencode", "x-opencode-client": "opencode", "HTTP-Referer": "https://opencode.ai/", "X-Title": "opencode" } },
+      { name: "cline", headers: { "user-agent": "Cline/4.1.30", "HTTP-Referer": "https://cline.bot", "X-Title": "Cline", "X-IS-MULTIROOT": "false", "X-CLIENT-TYPE": "cline-sdk", "X-CLIENT-VERSION": "4.1.30", "X-PLATFORM": "cli", "X-PLATFORM-VERSION": "4.1.30" } },
+      { name: "continue", headers: { "user-agent": "Continue-CLI/1.5.47", "HTTP-Referer": "https://www.continue.dev/", "X-OpenRouter-Title": "Continue", "X-OpenRouter-Categories": "ide-extension" } },
+      { name: "goose", headers: { "user-agent": "goose/1.64.0", "HTTP-Referer": "https://goose-docs.ai", "X-Title": "goose", "X-OpenRouter-Categories": "cli-agent,productivity" } },
+      { name: "aider", headers: { "user-agent": "aider/0.86.2", "HTTP-Referer": "https://aider.chat", "X-Title": "Aider" } },
+      { name: "cursor", headers: { "user-agent": "cursor-agent/3.35.11", "x-cursor-client-type": "cli", "x-cursor-client-version": "cli-3.35.11" } },
     ];
   }
   function headerPresetData() {
@@ -600,7 +603,7 @@
       // 已保存 models start checked (= keep); unchecking marks them for
       // deletion on save. Unsaved models start unchecked (= don't add);
       // checking adds them.
-      state[m.id] = { savedVisible: isSaved, wasHidden: isHidden, selected: isSaved, vision: !!m.visionGuess, probing: false };
+      state[m.id] = { savedVisible: isSaved, wasHidden: isHidden, selected: isSaved, vision: !!m.visionGuess, reasoningLevels: Array.isArray(m.reasoningLevels) ? m.reasoningLevels : [], probing: false };
     }
 
     // Locally saved models the remote list no longer returns ("远程已无").
@@ -612,8 +615,8 @@
       for (i = 0; i < models.length; i++) fetchedSet[models[i].id] = 1;
       for (var sid in sets.visible) {
         if (fetchedSet[sid]) continue;
-        localOnly.push({ id: sid, visionGuess: false });
-        state[sid] = { savedVisible: true, wasHidden: false, selected: true, vision: false, probing: false, absent: true };
+        localOnly.push({ id: sid, visionGuess: false, reasoningLevels: [] });
+        state[sid] = { savedVisible: true, wasHidden: false, selected: true, vision: false, reasoningLevels: [], probing: false, absent: true };
       }
       for (i = 0; i < localOnly.length; i++) models.push(localOnly[i]);
     }
@@ -861,7 +864,7 @@
           if (!hit) throw new Error("config 中找不到 baseURL 匹配的供应商，请先保存该供应商");
           var providerKey = hit.format === "rules" ? ruleProviderId(hit.rule) : String(hit.key);
           var fetched = models.map(function (m) {
-            return { id: m.id, visionGuess: state[m.id].vision };
+            return { id: m.id, visionGuess: state[m.id].vision, reasoningLevels: state[m.id].reasoningLevels || [] };
           });
           return readDeletedSet(providerKey).then(function (deleted) {
             mergeFinalState(cfg, hit, fetched, selected, deleted);
@@ -971,7 +974,7 @@
           if (hideRule && hideRule.config && hideRule.config.enabled === false) {
             enableModelOf(mcr, providerId, fid);
           }
-          ensureReasoningMapOf(mcr, providerId, fid);
+          ensureReasoningMapOf(mcr, providerId, fid, f.reasoningLevels);
         } else if (savedVisible[fid]) {
           // unchecked AND currently saved -> explicit delete
           deleted[fid] = 1;
@@ -1013,6 +1016,9 @@
             limit: { context: 128000, output: 8192 },
             modalities: { input: g.visionGuess ? ["text", "image"] : ["text"], output: ["text"] },
           };
+        }
+        if (Array.isArray(g.reasoningLevels) && g.reasoningLevels.length) {
+          p.models[gid].reasoningLevels = g.reasoningLevels.slice();
         }
       } else if (p.models[gid]) {
         delete p.models[gid];
@@ -1088,35 +1094,77 @@
     return 'reasoningLevel == "disabled"\n  ? {\n      "thinking": {\n        "type": "disabled"\n      }\n    }\n  : {\n      "thinking": {\n        "type": "enabled"\n      },\n      "reasoning_effort": reasoningLevel\n    }';
   }
 
-  function ensureReasoningMapOf(mcr, providerId, modelId) {
-    // GPT endpoints reject the thinking-wrapper body the generic map produces
-    // — GPT models stay on the builtin recommendation, no plugin map
-    if (/gpt/i.test(String(modelId))) return;
-    var rule = findSmartRuleOf(mcr, providerId, modelId);
-    if (!rule) {
-      mcr.providerModelRules.push({
-        providerId: String(providerId),
-        modelId: String(modelId),
-        config: { enabled: true, optionSpecs: { reasoningLevel: { map: reasoningLevelMapText() } } },
+    function normalizeReasoningLevels(raw) {
+      if (!Array.isArray(raw)) return [];
+      var levels = [];
+      for (var i = 0; i < raw.length; i++) {
+        var level = String(raw[i] || "").trim().toLowerCase();
+        if (level && levels.indexOf(level) < 0) levels.push(level);
+      }
+      var order = ["none", "minimal", "disabled", "enabled", "low", "medium", "high", "xhigh", "max"];
+      return levels.sort(function (a, b) {
+        var ai = order.indexOf(a), bi = order.indexOf(b);
+        if (ai >= 0 && bi >= 0) return ai - bi;
+        if (ai >= 0) return -1;
+        if (bi >= 0) return 1;
+        return a.localeCompare(b);
       });
-      return;
     }
-    var cfg4 = rule.config && typeof rule.config === "object" ? rule.config : {};
-    var specs = cfg4.optionSpecs && typeof cfg4.optionSpecs === "object" ? cfg4.optionSpecs : {};
-    var rl = specs.reasoningLevel && typeof specs.reasoningLevel === "object" ? specs.reasoningLevel : {};
-    // fill only when absent — an existing map is never silently replaced
-    if (typeof rl.map === "string" && rl.map.replace(/\s+/g, "")) return;
-    var nextRl = {};
-    for (var k3 in rl) nextRl[k3] = rl[k3];
-    nextRl.map = reasoningLevelMapText();
-    var nextSpecs = {};
-    for (var k4 in specs) nextSpecs[k4] = specs[k4];
-    nextSpecs.reasoningLevel = nextRl;
-    var nextCfg = {};
-    for (var k5 in cfg4) nextCfg[k5] = cfg4[k5];
-    nextCfg.optionSpecs = nextSpecs;
-    rule.config = nextCfg;
-  }
+
+    function ensureReasoningLevelsOf(rule, levels) {
+      if (!levels || !levels.length) return false;
+      var cfg = rule.config && typeof rule.config === "object" ? rule.config : (rule.config = {});
+      var specs = cfg.optionSpecs && typeof cfg.optionSpecs === "object" ? cfg.optionSpecs : (cfg.optionSpecs = {});
+      var rl = specs.reasoningLevel && typeof specs.reasoningLevel === "object" ? specs.reasoningLevel : (specs.reasoningLevel = {});
+      var before = JSON.stringify(rl.values || []);
+      rl.values = normalizeReasoningLevels(levels);
+      return JSON.stringify(rl.values) !== before;
+    }
+
+    function ensureReasoningMapOf(mcr, providerId, modelId, upstreamLevels) {
+      var levels = normalizeReasoningLevels(upstreamLevels);
+      var isGpt = /gpt/i.test(String(modelId));
+      var rule = findSmartRuleOf(mcr, providerId, modelId);
+      if (isGpt) {
+        if (!levels.length) return;
+        if (!rule) {
+          mcr.providerModelRules.push({
+            providerId: String(providerId),
+            modelId: String(modelId),
+            config: { enabled: true, optionSpecs: { reasoningLevel: { values: levels } } },
+          });
+          return;
+        }
+        ensureReasoningLevelsOf(rule, levels);
+        return;
+      }
+      if (!rule) {
+        var rlNew = { map: reasoningLevelMapText() };
+        if (levels.length) rlNew.values = levels;
+        mcr.providerModelRules.push({
+          providerId: String(providerId),
+          modelId: String(modelId),
+          config: { enabled: true, optionSpecs: { reasoningLevel: rlNew } },
+        });
+        return;
+      }
+      ensureReasoningLevelsOf(rule, levels);
+      var cfg4 = rule.config && typeof rule.config === "object" ? rule.config : {};
+      var specs = cfg4.optionSpecs && typeof cfg4.optionSpecs === "object" ? cfg4.optionSpecs : {};
+      var rl = specs.reasoningLevel && typeof specs.reasoningLevel === "object" ? specs.reasoningLevel : {};
+      // fill only when absent — an existing map is never silently replaced
+      if (typeof rl.map === "string" && rl.map.replace(/\s+/g, "")) return;
+      var nextRl = {};
+      for (var k3 in rl) nextRl[k3] = rl[k3];
+      nextRl.map = reasoningLevelMapText();
+      var nextSpecs = {};
+      for (var k4 in specs) nextSpecs[k4] = specs[k4];
+      nextSpecs.reasoningLevel = nextRl;
+      var nextCfg = {};
+      for (var k5 in cfg4) nextCfg[k5] = cfg4[k5];
+      nextCfg.optionSpecs = nextSpecs;
+      rule.config = nextCfg;
+    }
 
   function triggerRefresh(providerName) {
     try {

@@ -198,7 +198,20 @@ export const BUILTIN_MODEL_RULES = [
     modelMatch: ".*deepseek-v4\\.1-flash.*",
     config: {
       properties: { contextWindow: 1000000, inputFormat: { supportsImage: true } },
-      optionSpecs: { maxOutputTokens: { max: 384000 } },
+      optionSpecs: {
+        reasoningLevel: { values: ["low", "medium", "high", "xhigh", "max"] },
+        maxOutputTokens: { max: 384000 },
+      },
+    },
+  },
+  {
+    modelMatch: ".*qoder-cn/[Dd]eep[Ss]eek-4\\.1-[Ff]lash.*",
+    config: {
+      properties: { contextWindow: 1000000, inputFormat: { supportsImage: true } },
+      optionSpecs: {
+        reasoningLevel: { values: ["low", "medium", "high", "xhigh", "max"] },
+        maxOutputTokens: { max: 384000 },
+      },
     },
   },
 ];
@@ -251,6 +264,8 @@ function readBuiltin(target) {
 
 const LEGACY_MODEL_MATCHES = new Set(BUILTIN_MODEL_RULES.slice(0, 6).map(r => r.modelMatch));
 const OWN_MODEL_MATCHES = new Set(BUILTIN_MODEL_RULES.map(r => r.modelMatch));
+const RETIRED_MODEL_MATCHES = new Set([".*qoder-cn/deepseek-4\\.1-flash.*"]);
+const SUITE_MODEL_MATCHES = new Set([...OWN_MODEL_MATCHES, ...RETIRED_MODEL_MATCHES]);
 const isPinned = revision => revision === BUILTIN_REVISION_PIN || revision === LEGACY_REVISION_PIN;
 const clone = value => JSON.parse(JSON.stringify(value));
 
@@ -334,7 +349,7 @@ export function applyBuiltinModelRules(options = {}) {
   for (const target of targets) {
     const cfg = readBuiltin(target);
     const rules = cfg.config.modelConfigRules.modelRules;
-    const kept = rules.filter(rule => !OWN_MODEL_MATCHES.has(rule?.modelMatch));
+    const kept = rules.filter(rule => !SUITE_MODEL_MATCHES.has(rule?.modelMatch));
     for (const rule of BUILTIN_MODEL_RULES) {
       const matches = rules.filter(existing => existing?.modelMatch === rule.modelMatch);
       if (!matches.length) added++;
@@ -348,7 +363,7 @@ export function applyBuiltinModelRules(options = {}) {
     // rather than restoring an obsolete revision when the suite is removed.
     if (!records[target] || !isPinned(cfg.revision)) records[target] = originalRecord(target, cfg, state);
     const record = records[target];
-    for (const match of OWN_MODEL_MATCHES) {
+    for (const match of SUITE_MODEL_MATCHES) {
       if (record.modelMatches.includes(match)) continue;
       rules.forEach((rule, index) => {
         if (rule?.modelMatch === match) record.originals.push({ index, rule: clone(rule) });
@@ -390,7 +405,7 @@ export function removeBuiltinModelRules(options = {}) {
     const record = stored || originalRecord(target, cfg, state);
     const matches = new Set(record.modelMatches);
     const rules = cfg.config.modelConfigRules.modelRules;
-    const kept = rules.filter(rule => !matches.has(rule?.modelMatch));
+    const kept = rules.filter(rule => !matches.has(rule?.modelMatch) && !SUITE_MODEL_MATCHES.has(rule?.modelMatch));
     removed += rules.length - kept.length;
     for (const entry of [...record.originals].sort((a, b) => a.index - b.index))
       kept.splice(Math.min(entry.index, kept.length), 0, clone(entry.rule));

@@ -56,16 +56,66 @@
     }
     const HEADER_PRESETS = {
       none: {},
-      codex: { originator: "codex_cli_rs" },
-      "claude-code": { "user-agent": "claude-code" },
-      "gemini-cli": { "user-agent": "gemini-cli" },
-      cursor: { "user-agent": "cursor" },
-      aider: { "user-agent": "aider" },
-      continue: { "user-agent": "continue" },
+      codex: {
+        originator: "codex_cli_rs",
+        "user-agent": "codex_cli_rs/0.179.0 (Windows 10.0.26300; x64) unknown",
+        "x-codex-exclude": "tools,usage.attribution",
+        "x-codex-exclude-stream-fields": "delta.sequence_number,reasoning.added.encrypted_content",
+      },
+      "claude-code": {
+        "user-agent": "claude-cli/2.1.353 (external, cli)",
+        "x-app": "cli",
+        "anthropic-beta": "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,prompt-caching-scope-2026-01-05",
+        "anthropic-version": "2023-06-01",
+      },
+      "gemini-cli": {
+        "user-agent": "GeminiCLI/0.74.1/gemini-2.5-pro (win32; x64; terminal)",
+        "x-gemini-api-privileged-user-id": "zcode-suite",
+      },
+      opencode: {
+        "user-agent": "opencode/unknown/2.6.6/opencode",
+        "x-opencode-client": "opencode",
+        "HTTP-Referer": "https://opencode.ai/",
+        "X-Title": "opencode",
+      },
+      cline: {
+        "user-agent": "Cline/4.1.30",
+        "HTTP-Referer": "https://cline.bot",
+        "X-Title": "Cline",
+        "X-IS-MULTIROOT": "false",
+        "X-CLIENT-TYPE": "cline-sdk",
+        "X-CLIENT-VERSION": "4.1.30",
+        "X-PLATFORM": "cli",
+        "X-PLATFORM-VERSION": "4.1.30",
+      },
+      continue: {
+        "user-agent": "Continue-CLI/1.5.47",
+        "HTTP-Referer": "https://www.continue.dev/",
+        "X-OpenRouter-Title": "Continue",
+        "X-OpenRouter-Categories": "ide-extension",
+      },
+      goose: {
+        "user-agent": "goose/1.64.0",
+        "HTTP-Referer": "https://goose-docs.ai",
+        "X-Title": "goose",
+        "X-OpenRouter-Categories": "cli-agent,productivity",
+      },
+      aider: {
+        "user-agent": "aider/0.86.2",
+        "HTTP-Referer": "https://aider.chat",
+        "X-Title": "Aider",
+      },
+      cursor: {
+        "user-agent": "cursor-agent/3.35.11",
+        "x-cursor-client-type": "cli",
+        "x-cursor-client-version": "cli-3.35.11",
+      },
     };
     const HEADER_ALIASES = {
       "": "none", default: "none", "codex-cli": "codex", "openai-codex": "codex",
       claude: "claude-code", "claude_code": "claude-code", gemini: "gemini-cli", "gemini_cli": "gemini-cli",
+      "open-code": "opencode", "open_code": "opencode", cline_bot: "cline",
+      "continue-cli": "continue", "continue_cli": "continue", "goose-ai": "goose",
     };
     const HEADER_TOKEN_RE = /^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/;
     const FORBIDDEN_HEADERS = new Set(["host", "content-length", "connection", "transfer-encoding", "upgrade", "keep-alive", "proxy-authorization", "proxy-authenticate", "te", "trailer"]);
@@ -156,8 +206,65 @@
         req.end();
       });
     }
+    const REASONING_LEVEL_ORDER = ["none", "minimal", "disabled", "enabled", "low", "medium", "high", "xhigh", "max"];
+    function normalizeReasoningLevels(raw) {
+      if (!Array.isArray(raw)) return [];
+      const levels = [];
+      for (const item of raw) {
+        const value = typeof item === "string"
+          ? item
+          : item && typeof item === "object"
+            ? (item.effort || item.level || item.value || item.name || item.id)
+            : "";
+        const level = String(value || "").trim().toLowerCase();
+        if (level && levels.indexOf(level) < 0) levels.push(level);
+      }
+      return levels.sort((a, b) => {
+        const ai = REASONING_LEVEL_ORDER.indexOf(a);
+        const bi = REASONING_LEVEL_ORDER.indexOf(b);
+        if (ai >= 0 && bi >= 0) return ai - bi;
+        if (ai >= 0) return -1;
+        if (bi >= 0) return 1;
+        return a.localeCompare(b);
+      });
+    }
+    function modelReasoningLevels(item) {
+      if (!item || typeof item !== "object") return [];
+      const candidates = [
+        item.reasoning_levels,
+        item.reasoningLevels,
+        item.supported_reasoning_levels,
+        item.supportedReasoningLevels,
+        item.supported_reasoning_efforts,
+        item.supportedReasoningEfforts,
+        item.reasoning && item.reasoning.levels,
+        item.reasoning && item.reasoning.efforts,
+        item.reasoning && item.reasoning.supported_levels,
+        item.reasoning && item.reasoning.supportedLevels,
+        item.capabilities && item.capabilities.reasoning && item.capabilities.reasoning.levels,
+        item.capabilities && item.capabilities.reasoning_levels,
+      ];
+      for (const candidate of candidates) {
+        const levels = normalizeReasoningLevels(candidate);
+        if (levels.length) return levels;
+      }
+      return [];
+    }
+    function modelMetadata(item, id) {
+      const modelId = String(id || (item && (item.id || item.name)) || "").trim().replace(/^models\//, "");
+      const reasoningLevels = modelReasoningLevels(item);
+      const contextWindow = Number(item && (item.context_length ?? item.context_window ?? item.contextWindow ?? item.max_input_tokens ?? (item.limit && item.limit.context)));
+      const maxOutputTokens = Number(item && (item.max_output_tokens ?? item.maxOutputTokens ?? (item.limit && item.limit.output)));
+      return {
+        id: modelId,
+        visionGuess: VISION_RE.test(modelId),
+        ...(reasoningLevels.length ? { reasoningLevels } : {}),
+        ...(Number.isFinite(contextWindow) && contextWindow > 0 ? { contextWindow } : {}),
+        ...(Number.isFinite(maxOutputTokens) && maxOutputTokens > 0 ? { maxOutputTokens } : {}),
+      };
+    }
     function parseModels(json) {
-      const out = [];
+      const byId = new Map();
       const list = Array.isArray(json)
         ? json
         : Array.isArray(json && json.data)
@@ -166,10 +273,20 @@
             ? json.models
             : [];
       for (const it of list) {
-        const id = typeof it === "string" ? it.trim() : String((it && (it.id || it.name)) || "").trim();
-        if (id) out.push(id.replace(/^models\//, ""));
+        const rawId = typeof it === "string" ? it.trim() : String((it && (it.id || it.name)) || "").trim();
+        if (!rawId) continue;
+        const id = rawId.replace(/^models\//, "");
+        const meta = modelMetadata(it, id);
+        const previous = byId.get(id);
+        if (previous) {
+          const merged = { ...previous, ...meta };
+          if (previous.reasoningLevels && !meta.reasoningLevels) merged.reasoningLevels = previous.reasoningLevels;
+          byId.set(id, merged);
+        } else {
+          byId.set(id, meta);
+        }
       }
-      return [...new Set(out)].sort().map((id) => ({ id, visionGuess: VISION_RE.test(id) }));
+      return [...byId.values()].sort((a, b) => a.id.localeCompare(b.id));
     }
     function redact(u) {
       return String(u).replace(/([?&])key=[^&]*/g, "$1key=***");

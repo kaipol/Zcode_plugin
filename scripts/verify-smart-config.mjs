@@ -308,6 +308,8 @@ const uiMerge = new Function(
     "unhideModelOf",
     "enableModelOf",
     "reasoningLevelMapText",
+    "normalizeReasoningLevels",
+    "ensureReasoningLevelsOf",
     "ensureReasoningMapOf",
   ]) + "\nreturn { mergeFinalState: mergeFinalState };",
 )();

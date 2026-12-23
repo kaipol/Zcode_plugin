@@ -72,12 +72,85 @@ export function visionGuess(id) {
   return VISION_RE.test(id || "");
 }
 
-// Accepts the response shapes seen in the wild per dialect; returns [{id}].
+const REASONING_LEVEL_ORDER = ["none", "minimal", "disabled", "enabled", "low", "medium", "high", "xhigh", "max"];
+
+function normalizeReasoningLevels(raw) {
+  if (!Array.isArray(raw)) return [];
+  const levels = [];
+  for (const item of raw) {
+    const value = typeof item === "string"
+      ? item
+      : item && typeof item === "object"
+        ? (item.effort ?? item.level ?? item.value ?? item.name ?? item.id)
+        : "";
+    const level = String(value ?? "").trim().toLowerCase();
+    if (level && !levels.includes(level)) levels.push(level);
+  }
+  return levels.sort((a, b) => {
+    const ai = REASONING_LEVEL_ORDER.indexOf(a);
+    const bi = REASONING_LEVEL_ORDER.indexOf(b);
+    if (ai >= 0 && bi >= 0) return ai - bi;
+    if (ai >= 0) return -1;
+    if (bi >= 0) return 1;
+    return a.localeCompare(b);
+  });
+}
+
+export function modelReasoningLevels(item) {
+  if (!item || typeof item !== "object") return [];
+  const candidates = [
+    item.reasoning_levels,
+    item.reasoningLevels,
+    item.supported_reasoning_levels,
+    item.supportedReasoningLevels,
+    item.supported_reasoning_efforts,
+    item.supportedReasoningEfforts,
+    item.reasoning?.levels,
+    item.reasoning?.efforts,
+    item.reasoning?.supported_levels,
+    item.reasoning?.supportedLevels,
+    item.capabilities?.reasoning?.levels,
+    item.capabilities?.reasoning_levels,
+  ];
+  for (const candidate of candidates) {
+    const levels = normalizeReasoningLevels(candidate);
+    if (levels.length) return levels;
+  }
+  return [];
+}
+
+export function modelMetadata(item, id = "") {
+  const modelId = String(id || item?.id || item?.name || "").trim().replace(/^models\//, "");
+  const reasoningLevels = modelReasoningLevels(item);
+  const contextWindow = Number(item?.context_length ?? item?.context_window ?? item?.contextWindow ?? item?.max_input_tokens ?? item?.limit?.context);
+  const maxOutputTokens = Number(item?.max_output_tokens ?? item?.maxOutputTokens ?? item?.limit?.output);
+  return {
+    id: modelId,
+    visionGuess: visionGuess(modelId),
+    ...(reasoningLevels.length ? { reasoningLevels } : {}),
+    ...(Number.isFinite(contextWindow) && contextWindow > 0 ? { contextWindow } : {}),
+    ...(Number.isFinite(maxOutputTokens) && maxOutputTokens > 0 ? { maxOutputTokens } : {}),
+  };
+}
+
+// Accepts the response shapes seen in the wild per dialect; returns model
+// metadata including upstream reasoning levels when the provider exposes them.
 export function parseModelsResponse(dialect, json) {
   const out = [];
+  const byId = new Map();
   const push = (raw) => {
-    const id = typeof raw === "string" ? raw.trim() : String(raw?.id ?? raw?.name ?? "").trim();
-    if (id) out.push(id.replace(/^models\//, ""));
+    const rawId = typeof raw === "string" ? raw.trim() : String(raw?.id ?? raw?.name ?? "").trim();
+    if (!rawId) return;
+    const id = rawId.replace(/^models\//, "");
+    const meta = modelMetadata(raw, id);
+    const previous = byId.get(id);
+    if (previous) {
+      const merged = { ...previous, ...meta };
+      if (previous.reasoningLevels && !meta.reasoningLevels) merged.reasoningLevels = previous.reasoningLevels;
+      byId.set(id, merged);
+    } else {
+      byId.set(id, meta);
+    }
   };
   const list = Array.isArray(json)
     ? json
@@ -87,7 +160,8 @@ export function parseModelsResponse(dialect, json) {
         ? json.models
         : [];
   for (const item of list) push(item);
-  return [...new Set(out)].sort().map((id) => ({ id, visionGuess: visionGuess(id) }));
+  out.push(...byId.values());
+  return out.sort((a, b) => a.id.localeCompare(b.id));
 }
 
 export async function fetchModels(baseUrl, apiKey, { dialect = "auto", headers, headerPreset = "none", timeoutMs = 10000, signal } = {}) {
